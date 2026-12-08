@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Transfer only the generated Manifest and evidence; replay the rotation in Publish."""
+"""Shared checks for release candidates and their handoff."""
 
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import re
 import stat
 import subprocess
-import zipfile
 from pathlib import Path
 
 from overlay_policy import OverlayPolicyError, parse_version, version_text
@@ -35,10 +33,6 @@ def verify_checkout(root: Path, sha: str) -> None:
     require(bool(SHA.fullmatch(sha)), "Invalid base SHA.")
     require(git(root, "rev-parse", "HEAD").decode().strip() == sha, "Checkout differs from base.")
     require(not git(root, "status", "--porcelain", "--untracked-files=all"), "Checkout is not clean.")
-
-
-def sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def canonical_version(tag: str) -> str:
@@ -89,27 +83,30 @@ def verify_manifest(data: bytes, base: bytes, candidate: str, fallback: str, arc
     require(entries[retained] == manifest_entries(base).get(retained), "Retained DIST changed.")
 
 
-def candidate_hashes(root: Path, version: str) -> dict[str, str]:
-    files = (Path("README.md"), Path("README.en.md"), MANIFEST, ebuild(version))
-    for path in files:
-        require(stat.S_ISREG((root / path).lstat().st_mode), f"Not a regular candidate file: {path}")
-    return {str(path): sha256((root / path).read_bytes()) for path in files}
+def verify_candidate_index(root: Path, version: str, removed: str) -> str:
+    expected = {(b"M", b"README.md"), (b"M", b"README.en.md"),
+                (b"M", str(MANIFEST).encode()), (b"A", str(ebuild(version)).encode()),
+                (b"D", str(ebuild(removed)).encode())}
+    entries = git(root, "diff", "--cached", "--no-renames", "--name-status", "-z").split(b"\0")
+    require(entries[-1] == b"" and len(entries) == 2 * len(expected) + 1
+            and set(zip(entries[::2], entries[1::2])) == expected, "Unexpected staged candidate changes.")
+    git(root, "diff", "--cached", "--check")
+    for status, name in expected:
+        path = name.decode()
+        if status == b"D":
+            mode = git(root, "ls-tree", "HEAD", "--", path)
+            require(mode.startswith(b"100644 blob "), "Unexpected base file mode.")
+        else:
+            mode = git(root, "ls-files", "--stage", "--", path)
+            require(mode.startswith(b"100644 "), "Unexpected staged file mode.")
+    return git(root, "write-tree").decode().strip()
 
 
-def read_artifact(download: Path, digest: str) -> tuple[dict, bytes]:
+def read_artifact(download: Path) -> tuple[dict, bytes]:
     require(stat.S_ISDIR(download.lstat().st_mode), "Artifact download is not a regular directory.")
-    paths = list(download.iterdir())
-    require(len(paths) == 1 and stat.S_ISREG(paths[0].lstat().st_mode), "Expected one regular artifact ZIP.")
-    require(paths[0].stat().st_size <= ARCHIVE_LIMIT, "Artifact is too large.")
-    data = paths[0].read_bytes()
-    require(sha256(data) == digest, "Artifact SHA256 differs from upload.")
-    # No extraction: read exactly two regular files as data, never execute artifact content.
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        entries = archive.infolist()
-        require(len(entries) == 2 and {entry.filename for entry in entries} == {"release.json", "Manifest"},
-                "Unexpected artifact paths.")
-        for entry in entries:
-            require(entry.orig_filename == entry.filename and not entry.is_dir()
-                    and stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG)
-                    and entry.file_size <= ARCHIVE_LIMIT, "Invalid artifact entry.")
-        return json.loads(archive.read("release.json")), archive.read("Manifest")
+    paths = {path.name: path for path in download.iterdir()}
+    require(set(paths) == {"release.json", "candidate.patch"}, "Unexpected artifact paths.")
+    for path in paths.values():
+        require(stat.S_ISREG(path.lstat().st_mode) and path.stat().st_size <= ARCHIVE_LIMIT,
+                "Invalid artifact file.")
+    return json.loads(paths["release.json"].read_bytes()), paths["candidate.patch"].read_bytes()

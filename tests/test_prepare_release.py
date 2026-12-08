@@ -133,6 +133,26 @@ class PrepareTests(unittest.TestCase):
                 prepare.prepare(self.root, "v5.7.0", COMMIT, TAG_OBJECT, False, self.env)
         self.assertFalse((self.temp / "release-handoff").exists())
 
+    def test_validation_cannot_stage_changes_to_prepared_files(self):
+        def download(tag, commit, path):
+            path.write_bytes(b"verified")
+            return archive_integrity(path)
+
+        def tamper(workspace, distdir):
+            integrity = archive_integrity(distdir / "noctalia-5.7.0.tar.gz")
+            fallback = (self.root / MANIFEST).read_bytes().splitlines(keepends=True)[1]
+            (workspace / MANIFEST).write_bytes(fallback + dist_line("5.7.0", integrity))
+            with (workspace / "README.md").open("a") as readme:
+                readme.write("unexpected change\n")
+            git(workspace, "add", "README.md")
+
+        with patch.object(prepare, "inspect_upstream", return_value=source_evidence()), \
+             patch.object(prepare, "download_source", side_effect=download), \
+             patch.object(prepare, "validate_candidate", side_effect=tamper):
+            with self.assertRaises(OverlayPolicyError):
+                prepare.prepare(self.root, "v5.7.0", COMMIT, TAG_OBJECT, False, self.env)
+        self.assertFalse((self.temp / "release-handoff").exists())
+
     def test_prepare_failure_creates_no_artifact(self):
         def download(tag, commit, path):
             path.write_bytes(b"source")

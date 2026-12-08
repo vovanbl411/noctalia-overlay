@@ -16,7 +16,7 @@ checks release identity and describes the plan; it is not a tested candidate.
 ## Permissions and publication conditions
 
 Discover and Prepare have read-only repository permissions. The temporary
-candidate workspace has no Git metadata or credentials. Package tools run directly
+Git workspace has no remote or stored credentials. Package tools run directly
 on the runner without the GitHub token in their environment; they do not have
 container isolation. The distfile is checked again after validation. Publish has
 `actions: read`, `contents: write` and `pull-requests: write`. Actions are pinned
@@ -34,10 +34,10 @@ to a different repository are accepted.
 ### Artifact admission
 
 Publish verifies the upload ID, digest, run and original Prepare attempt with
-GitHub's Actions API, and checks the raw ZIP hash and exact regular-file set.
-It does not execute or extract the artifact. The deterministic rotation is
-replayed from trusted base code, and Manifest and all four file hashes must
-match evidence. The staged diff and file modes must match the package policy.
+GitHub's Actions API. The download action verifies the artifact digest. Publish
+checks the exact regular-file set, applies the patch to the verified base with
+`git apply --index` and checks allowed paths, operations and file modes. The
+resulting Git tree must match the tree SHA recorded by Prepare.
 
 ### Allowed writes
 

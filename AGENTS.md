@@ -24,8 +24,8 @@
 - [overlay_policy.py](scripts/overlay_policy.py) reads state and verifies packaging policy.
 - [watch_release.py](scripts/watch_release.py) discovers releases with read-only `gh api`.
 - [prepare_release.py](scripts/prepare_release.py) verifies sources, rotates files and runs pkgcore validation.
-- [release_handoff.py](scripts/release_handoff.py) handles Git, Manifest, hashes and artifact admission.
-- [publish_release.py](scripts/publish_release.py) replays the verified candidate and publishes with Git and `gh`.
+- [release_handoff.py](scripts/release_handoff.py) handles Git, Manifest integrity and artifact admission.
+- [publish_release.py](scripts/publish_release.py) applies the verified candidate patch and publishes with Git and `gh`.
 
 Prefer existing `gh`, Git and Gentoo commands over custom implementations.
 Keep scripts local, simple and testable; workflows orchestrate them. Do not

@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
-import io
-import stat
 import json
 import os
 import shutil
@@ -19,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from overlay_policy import OverlayPolicyError, Version, overlay_state, parse_version, update_readme_versions, validate_overlay, version_text
-from release_handoff import MANIFEST, SHA, archive_integrity, candidate_hashes, canonical_version, distfile, ebuild, git, require, sha256, verify_checkout, verify_manifest
+from release_handoff import MANIFEST, SHA, archive_integrity, canonical_version, distfile, ebuild, git, require, verify_candidate_index, verify_checkout, verify_manifest
 from watch_release import UPSTREAM, gh_api, resolve_tag
 
 SOURCE_URI = 'SRC_URI="https://github.com/noctalia-dev/noctalia/archive/v${PV}.tar.gz -> ${P}.tar.gz"'
@@ -199,18 +197,6 @@ def download_source(tag: str, commit: str, path: Path) -> dict:
     return archive_integrity(path)
 
 
-def workspace_snapshot(root: Path) -> dict:
-    """Check that validation changed no overlay file except its Manifest."""
-    files = {}
-    for path in root.rglob("*"):
-        mode = path.lstat().st_mode
-        require(stat.S_ISREG(mode) or stat.S_ISDIR(mode), f"Unexpected workspace entry: {path.name}")
-        relative = path.relative_to(root)
-        if stat.S_ISREG(mode) and relative != MANIFEST:
-            files[str(relative)] = (sha256(path.read_bytes()), stat.S_IMODE(mode))
-    return files
-
-
 def validate_candidate(workspace: Path, distdir: Path) -> None:
     # Do not pass the GitHub token or runner credentials to package tools.
     env = {key: os.environ[key] for key in ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "PYTHONDONTWRITEBYTECODE") if key in os.environ}
@@ -238,15 +224,17 @@ def prepare(root: Path, tag: str, commit: str, tag_object: str, dry_run: bool, e
         return
     temp = Path(env["RUNNER_TEMP"])
     workspace = temp / "noctalia-overlay"
-    workspace.mkdir()
-    # The archive is from the trusted, clean checkout; no .git or credentials.
-    with tarfile.open(fileobj=io.BytesIO(git(root, "archive", base))) as archive:
-        require(all(member.isfile() or member.isdir() for member in archive.getmembers()), "Checkout contains links or special files.")
-        archive.extractall(workspace, filter="data")
+    # Check out the verified local commit without carrying the checkout's remote or credentials.
+    subprocess.run(["git", "clone", "--no-local", "--no-checkout", str(root.resolve()), str(workspace)],
+                   check=True, capture_output=True)
+    git(workspace, "remote", "remove", "origin")
+    git(workspace, "checkout", "--detach", base)
+    verify_checkout(workspace, base)
     rotation = prepare_release(workspace, parse_version(version), dry_run=False).rotation
     require(rotation is not None, "Missing rotation.")
     require(SOURCE_URI in (workspace / ebuild(version)).read_text().splitlines(), "Unexpected SRC_URI.")
-    before = workspace_snapshot(workspace)
+    git(workspace, "add", "-A", "--", ".", ":(exclude)metadata/md5-cache/**")
+    rotation_tree = git(workspace, "write-tree").decode().strip()
     distdir = temp / "noctalia-distfiles"
     distdir.mkdir()
     path = distdir / distfile(version)
@@ -254,16 +242,20 @@ def prepare(root: Path, tag: str, commit: str, tag_object: str, dry_run: bool, e
     validate_candidate(workspace, distdir)
     require(archive_integrity(path) == integrity, "Distfile changed during pkgcore checks.")
     verify_manifest((workspace / MANIFEST).read_bytes(), (root / MANIFEST).read_bytes(), version, current, integrity)
-    after = candidate_hashes(workspace, version)
-    require(workspace_snapshot(workspace) == before, "Validation changed overlay files other than Manifest.")
-    require((workspace / ebuild(current)).read_bytes() == (root / ebuild(current)).read_bytes(), "Fallback ebuild changed.")
+    # Validation may create metadata cache, but must not change the prepared files.
+    git(workspace, "diff", "--exit-code", "--", ".", ":(exclude)gui-apps/noctalia/Manifest",
+        ":(exclude)metadata/md5-cache/**")
+    git(workspace, "diff", "--cached", "--exit-code", rotation_tree, "--", ".",
+        ":(exclude)gui-apps/noctalia/Manifest", ":(exclude)metadata/md5-cache/**")
+    git(workspace, "add", "-A", "--", ".", ":(exclude)metadata/md5-cache/**")
+    tree = verify_candidate_index(workspace, version, version_text(state.fallback.version))
     validate_overlay(workspace)
-    evidence = {"base": base, "run": env["GITHUB_RUN_ID"], "attempt": env["GITHUB_RUN_ATTEMPT"],
-                "tag": tag, "source": source, "archive": integrity, "files": after}
+    evidence = {"base": base, "tree": tree, "run": env["GITHUB_RUN_ID"],
+                "attempt": env["GITHUB_RUN_ATTEMPT"], "tag": tag, "source": source}
     handoff = temp / "release-handoff"
     handoff.mkdir()
     (handoff / "release.json").write_text(json.dumps(evidence, indent=2) + "\n")
-    shutil.copyfile(workspace / MANIFEST, handoff / "Manifest")
+    (handoff / "candidate.patch").write_bytes(git(workspace, "diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv"))
     with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
         summary.write(f"\nSource, rotation, Manifest and pkgcheck: passed.\n\n```json\n{json.dumps(evidence, indent=2)}\n```\n")
 

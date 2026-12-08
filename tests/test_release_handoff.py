@@ -1,19 +1,16 @@
 import gzip
 import hashlib
-import io
 import json
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 from overlay_policy import OverlayPolicyError
 from prepare_release import verify_git_archive
-from release_handoff import archive_integrity, read_artifact, sha256, verify_manifest
+from release_handoff import archive_integrity, read_artifact, verify_manifest
 
 
 def dist_line(version, integrity):
@@ -28,31 +25,18 @@ class HandoffTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.download = self.root / "download"
         self.download.mkdir()
-        self.archive = self.download / "candidate.zip"
-
-    def write_zip(self, extras=(), special=None):
-        with zipfile.ZipFile(self.archive, "w") as archive:
-            archive.writestr("release.json", json.dumps({"base": "a" * 40}))
-            info = zipfile.ZipInfo("Manifest")
-            if special:
-                info.external_attr = special << 16
-            archive.writestr(info, b"manifest")
-            for name in extras:
-                archive.writestr(name, "unexpected")
-        return sha256(self.archive.read_bytes())
-
-    def test_artifact_digest_and_exact_files(self):
-        digest = self.write_zip()
-        self.assertEqual(read_artifact(self.download, digest), ({"base": "a" * 40}, b"manifest"))
-        with self.assertRaisesRegex(OverlayPolicyError, "SHA256"):
-            read_artifact(self.download, "0" * 64)
-
-    def test_artifact_rejects_extra_path_or_symlink(self):
-        for extra in ("../escape", "scripts/publish_release.py", "Manifest"):
-            with self.subTest(extra=extra), self.assertRaises(OverlayPolicyError):
-                read_artifact(self.download, self.write_zip((extra,)))
-        with self.assertRaisesRegex(OverlayPolicyError, "entry"):
-            read_artifact(self.download, self.write_zip(special=stat.S_IFLNK | 0o777))
+    def test_artifact_exact_files(self):
+        (self.download / "release.json").write_text(json.dumps({"base": "a" * 40}))
+        (self.download / "candidate.patch").write_bytes(b"patch")
+        self.assertEqual(read_artifact(self.download), ({"base": "a" * 40}, b"patch"))
+        (self.download / "extra").write_text("unexpected")
+        with self.assertRaisesRegex(OverlayPolicyError, "paths"):
+            read_artifact(self.download)
+        (self.download / "extra").unlink()
+        (self.download / "candidate.patch").unlink()
+        (self.download / "candidate.patch").symlink_to(self.download / "release.json")
+        with self.assertRaisesRegex(OverlayPolicyError, "file"):
+            read_artifact(self.download)
 
     def test_manifest_binds_verified_source_and_retained_entry(self):
         archive = self.root / "archive"
