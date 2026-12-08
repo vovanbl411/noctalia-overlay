@@ -109,8 +109,10 @@ Niri session.
 
 ## Validation and maintenance
 
-Repository CI runs the automation unit tests. A full candidate preparation
-run checks the archive, Manifest and Gentoo metadata. Dependency resolution,
+Repository CI runs the automation unit tests on PRs to `main` and pushes to
+`main`. The release watcher only discovers updates; the separate release update
+workflow prepares and publishes a candidate. Preparation checks the archive,
+Manifest and Gentoo metadata. Dependency resolution,
 build and session checks are performed separately. The overlay claims no
 validation matrix for other profiles or architectures. For evidence about
 a specific candidate, see its PR and Prepare report.

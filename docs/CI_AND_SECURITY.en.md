@@ -1,123 +1,90 @@
 # CI, security and recovery
 
-[Русский](CI_AND_SECURITY.md) · [Automation walkthrough](AUTOMATION.en.md) ·
-[Install the overlay](../README.en.md)
+[Русская версия](CI_AND_SECURITY.md) · [Automation](AUTOMATION.en.md)
 
 ## Checks and evidence
 
-- **Repository CI** runs on `push` and `pull_request`. The
-  `Python unit tests` job runs PR code with `contents: read` and without
-  repository secrets. This is the required check name in the intended
-  settings. For PRs created
-  or updated with `GITHUB_TOKEN`, the `opened`, `synchronize` and `reopened`
-  events wait for approval. Someone with write access selects
-  **Approve workflows to run** on the PR. Check the result for its head.
-  [CI](../.github/workflows/ci.yml) · [GitHub trigger rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
-- **Candidate Prepare** checks the source, archive size and hashes,
-  Manifest and Gentoo metadata. It also runs unit tests. Dependency
-  resolution, full builds, installation and Niri checks are separate
-  acceptance steps. [Workflow](../.github/workflows/release-watcher.yml)
-- **Candidate evidence** is linked from the Draft PR. Check the base SHA,
-  Prepare run and attempt, the **Release readiness** JSON and individual
-  step logs. `passed`, `failed`, `skipped`, `not run`, `not applicable`
-  and `unknown` have distinct meanings. A successful job with skipped
-  steps gives evidence for the checks that ran. Full hosted candidate
-  validation and pilot acceptance require separate owner confirmation.
+CI runs offline unit tests on PRs to `main` and pushes to `main`. The required
+check remains `Python unit tests`. Watcher and Prepare do not repeat unit tests.
+Prepare must pass source identity and archive validation, rotation, Portage
+Manifest generation, pkgcheck and comparison with the checked candidate.
+Successful Prepare and artifact identity are verified by Publish. These checks
+do not establish dependency resolution, source build, installation or runtime
+compatibility. Those remain separate owner acceptance checks. A dry-run only
+checks release identity and describes the plan; it is not a tested candidate.
 
 ## Permissions and publication conditions
 
-The release workflow starts with `permissions: {}`. Prepare gets
-`contents: read` and `pull-requests: read`. Publish gets `contents: write`
-and `pull-requests: write`. Both check out `GITHUB_SHA` and verify a clean
-checkout. Every checkout uses `persist-credentials: false`. Discover
-receives the built-in token as `GH_TOKEN`. The publication step uses it
-for Git and the Draft PR request. Git authentication stays in the command
-environment. The Gentoo container receives a writable temporary copy and
-a read-only verified `DISTDIR`. The checkout's `.git` and secrets stay outside.
+Discover and Prepare have read-only repository permissions. The temporary
+Gentoo workspace has no Git metadata or credentials; only the checked distfile
+is mounted read-only. Publish has `actions: read`, `contents: write` and
+`pull-requests: write`. Actions are pinned by commit SHA, Gentoo images by digest,
+and checkout does not persist credentials. The built-in token is used through
+`gh` and a temporary Git authentication environment, not written to Git config.
 
-Prepare and Publish time out after 20 and 10 minutes respectively.
-The `noctalia-release-preparation` group allows one active run and keeps
-an active run going when another is requested (`cancel-in-progress: false`).
-The owner and GitHub can still change branches and PRs between checks.
-
-Publication requires the exact, case-sensitive context
-`vovanbl411/noctalia-overlay`, `refs/heads/main` and
-`vovanbl411/noctalia-overlay/.github/workflows/release-watcher.yml@refs/heads/main`.
-Only `schedule` and `workflow_dispatch` are admitted, with successful
-Prepare, complete readiness, and dry-run disabled. The checkout,
-`GITHUB_SHA` and handoff base must match. Both fetch and push URLs for
-`origin` must exactly match `https://github.com/vovanbl411/noctalia-overlay.git`.
+Publication accepts the exact repository, `refs/heads/main`, either of the two
+release workflow refs on `main`, schedule/manual events and successful Prepare
+only. The caller grants the local reusable workflow sufficient permissions;
+its Prepare job reduces them. A dry-run never publishes. Both configured and
+effective fetch/push URLs must identify the single target HTTPS repository;
+with and without `.git` are equivalent. No foreign destinations or rewriting
+to a different repository are accepted.
 
 ### Artifact admission
 
-Prepare uploads `release-handoff-<run_id>-<run_attempt>` for 30 days.
-Publish uses the exact ID from readiness for the current run and attempt,
-checks the raw ZIP's SHA-256 before extraction, and accepts only the
-expected paths, types and sizes. Before a remote write it checks schema v2,
-source and rotation, the candidate ebuild against the retained template,
-the Manifest, generated README blocks, the staged diff and the commit.
-The permitted changes add the candidate ebuild, remove the old fallback,
-and update the Manifest and both READMEs. [Handoff contents and provenance](AUTOMATION.en.md#hand-off-the-result)
+Publish verifies the upload ID, digest, run and original Prepare attempt with
+GitHub's Actions API, and checks the raw ZIP hash and exact regular-file set.
+It does not execute or extract the artifact. The deterministic rotation is
+replayed from trusted base code, and Manifest and all four file hashes must
+match evidence. The staged diff and file modes must match the package policy.
 
 ### Allowed writes
 
-Publish can create an absent `automation/noctalia-vX.Y.Z` branch and a
-Draft PR targeting `main`. Before both push and the PR request it checks
-conflicting open titles, exact-branch PR history and the current remote
-base. Before the PR request it also checks the candidate head against
-the confirmed commit. An existing ref blocks the write even at the
-same commit. A conflicting open PR, a prior closed PR for the exact
-branch, or an inconclusive API result also blocks writing. The owner merges.
+Only the deterministic candidate branch and a Draft PR against `main` may be
+created. Before remote writes, verify the current `main` SHA, PR history and
+candidate branch. A create-only lease prevents overwriting a concurrent branch.
+Check the remote base and candidate head again before opening the PR. An existing
+branch may be reused without modification only if its tree and sole parent match
+the checked candidate. An existing matching open Draft PR is not duplicated.
+No automatic merge, overwrite or deletion is permitted.
 
 ## Troubleshooting and recovery
 
-Start with the first required step that did not complete and read its
-log. For Publish, read the entire summary before deciding whether to
-rerun. CLI errors start with `Release publication error:`.
+- Discover failed: inspect the error and rerun Watcher.
+- Prepare failed: resolve the source or Gentoo error and rerun Prepare or Update.
+  No valid artifact means no Publish.
+- Publish failed after successful Prepare: use GitHub's **Re-run failed jobs**
+  or rerun the Publish job in the same run. Successful-job outputs are retained
+  by GitHub; Publish verifies the original attempt, not the new attempt number.
+  The artifact must still be available and `main` and the upstream tag unchanged.
+- Branch created but PR failed: the retry verifies the remote commit tree and
+  parent and can create the missing PR without another push. The log shows
+  confirmed branch creation/reuse and the PR/branch readback on failure.
+- Changed base or upstream tag: use a new Update run with the current base.
+- Closed/conflicting PR, nonmatching branch, expired artifact or inconclusive
+  readback: stop, inspect the remote state and resolve it manually. Never delete
+  or overwrite an unknown branch. If abandoning a candidate, remove only a
+  confirmed orphan you own, and consider its prior PR history.
 
-| Situation | What may have changed and what to inspect |
-| --- | --- |
-| Discover or rotation stopped | Branches and PRs are unchanged. Check the watcher outcome, tag, `VERSION`, base and two-version policy. `up-to-date`, `already-reported` and dry-run can skip later steps normally. |
-| Source, Gentoo or Manifest verification failed | Check the first failed step, expected `SRC_URI`, SHA, archive report, Manifest generation and `pkgcheck` result. A failed gate leaves the candidate ineligible. |
-| Upload, readiness, checkout or preflight rejected the candidate | The ZIP may already be stored in Actions. Check the run, attempt, ID, digest and base. A Publish-only rerun with an earlier Prepare attempt is rejected. If no remote write occurred, rerun the full workflow from the intended base. |
-| A branch or conflicting PR existed before push, or `main` advanced | Publish stops before writing. Check branch ownership and PR history. A stale base needs a new Prepare on current `main`. |
-| Push failed, was ambiguous, or returned `up-to-date` | Publish sends no Draft PR request. Inspect read-back of the ref and exact-branch PRs. Observing the ref does not establish that this run created it. |
-| Branch creation was confirmed and a later check or the PR request failed | The branch may remain on GitHub. Check **Last confirmed write**, the ref, the commit and **Exact-head PR state**. An empty read-back after an ambiguous PR request leaves the outcome `UNKNOWN`. |
-
-An absent branch is an observation before a write attempt. An existing
-branch needs an owner decision. Only a `[new branch]` push result
-confirms that this run created a ref. If another actor creates the ref
-between the read and the push, the expected-absent condition protects it
-from replacement.
-
-After a possible write, verify branch ownership and the exact head,
-parent and tree against the validated base and handoff diff. Then check
-current remote `main` and the full PR history for that branch. Review
-any PR already present first. Open a Draft PR manually only for a
-verified branch with a current base and resolved conflicts. If abandoning
-the candidate, delete only a confirmed orphan you own. Deletion preserves
-PR history. Resolve a prior closed-PR conflict separately. Automation
-retains its create-only policy and performs no retries, deletions,
-overwrites or branch reuse.
+The GitHub runner's actual permissions, artifact handoff and failed-job retry
+must be validated on the deployed implementation. They are not established by
+local mocked GitHub/Gentoo tests alone. GitHub documents retained job outputs in
+[Re-running workflows and jobs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
 
 ## Owner acceptance
 
-1. Check the exact PR head, target `main`, commit parent and ebuild,
-   Manifest and README diff. Review the upstream release notes,
-   provenance, unusual signing details, packaging and dependencies.
-2. Open the Prepare attempt named in the PR. Check the base SHA, readiness,
-   applicable step results and `Python unit tests` on the exact head.
-3. On Gentoo, confirm that the configured overlay points to the candidate
-   checkout and `git rev-parse HEAD` there matches the PR head.
-   `doas emerge -pv gui-apps/noctalia` previews the plan and repository
-   selection. Verify the candidate version and `::noctalia-overlay`
-   before installing. Record the head, version, profile, architecture,
-   USE and installation method.
-4. Install the exact candidate from that checkout. A binpkg installation
-   demonstrates binary package installation. Record a source build separately
-   when claiming source build evidence. In a normal Niri session, test the
-   panel, notifications, networking, audio and screen locking. Record
-   the results and merge manually once the applicable checks pass.
+1. Check exact PR head, target `main`, parent and ebuild, Manifest and README diff.
+   Review upstream release notes, provenance, signing status, packaging and dependencies.
+2. Open the original Prepare attempt from the PR. Verify successful preparation,
+   exact base and evidence. Confirm `Python unit tests` on the exact PR head.
+   PRs created using `GITHUB_TOKEN` may require owner approval of the CI run;
+   if CI is absent, do not bypass the required check.
+3. On Gentoo, verify the candidate checkout and exact PR head. Use
+   `doas emerge -pv gui-apps/noctalia` to preview resolver selection. Record
+   version, overlay, head, profile, architecture, USE and installation method.
+4. Install the exact candidate. Record source build separately from binary
+   package installation. Test panel, notifications, network, audio and lock screen
+   in a normal Niri session. Merge manually after applicable checks pass.
 
 ## Expected GitHub settings
 

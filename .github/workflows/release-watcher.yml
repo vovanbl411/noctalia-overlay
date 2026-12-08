@@ -1,238 +1,61 @@
 ---
-name: Prepare Noctalia release
+name: Release watcher
 
 on:
   schedule:
-    # 06:17 UTC: avoid the top-of-hour Actions load peak.
-    - cron: "17 6 * * *"
+    - cron: '17 6 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Report the planned rotation without creating a branch or Draft PR"
-        required: false
-        default: false
+        description: Preview rotation without publishing
         type: boolean
+        default: false
 
 permissions: {}
 
 concurrency:
-  group: noctalia-release-preparation
+  group: noctalia-release-watcher
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    name: Prepare a stable Noctalia release
+  discover:
+    name: Discover
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
     outputs:
-      readiness: ${{ steps.ready.outputs.readiness }}
-    env:
-      DRY_RUN: ${{ inputs.dry_run || false }}
-      GENTOO_PORTAGE_IMAGE: gentoo/portage@sha256:ce69e5b771bfe9404731e846b835346c34f2c82817ac3626f13af198689a1961
-      GENTOO_STAGE3_IMAGE: gentoo/stage3@sha256:d8536e52677e3efe4caf048ca588bc685bc2d24d7fdfc882de1cdc6d38c81d96
+      has_update: ${{ steps.watch.outputs.has_update }}
+      release_tag: ${{ steps.watch.outputs.release_tag }}
+      commit: ${{ steps.watch.outputs.target_commit_sha }}
+      tag_object: ${{ steps.watch.outputs.tag_object_sha }}
     steps:
-      - name: Check out the overlay
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-
-      - name: Verify the preparation checkout
-        id: checkout
-        run: python3 scripts/release_handoff.py verify-checkout --repository-root "$GITHUB_WORKSPACE"
-
-      - name: Discover the latest stable release
+      - name: Discover stable release
         id: watch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/watch_release.py \
             ${{ inputs.dry_run && '--dry-run' || '' }} \
-            --result-json "$RUNNER_TEMP/noctalia-release.json" \
-            --github-output "$GITHUB_OUTPUT" \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --result-json "$RUNNER_TEMP/release.json" \
+            --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
 
-      - name: Decide whether publishing is allowed
-        id: eligibility
-        env:
-          OUTCOME: ${{ steps.watch.outputs.outcome }}
-        run: |
-          python3 scripts/release_handoff.py publish-eligibility \
-            --outcome "$OUTCOME" \
-            ${{ inputs.dry_run && '--dry-run' || '' }} \
-            --github-output "$GITHUB_OUTPUT"
-
-      - name: Run Python unit tests
-        id: unit_tests
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
-
-      - name: Create sanitized overlay workspace
-        if: steps.watch.outputs.has_update == 'true'
-        run: |
-          python3 scripts/release_handoff.py copy-workspace \
-            --source "$GITHUB_WORKSPACE" \
-            --destination "$RUNNER_TEMP/noctalia-overlay"
-
-      - name: Prepare the release rotation
-        id: rotation
-        if: steps.watch.outputs.has_update == 'true'
-        env:
-          RELEASE_TAG: ${{ steps.watch.outputs.release_tag }}
-        run: |
-          python3 scripts/prepare_release.py \
-            --repository-root "$RUNNER_TEMP/noctalia-overlay" \
-            ${{ inputs.dry_run && '--dry-run' || '' }} \
-            --release-tag "$RELEASE_TAG" \
-            --github-output "$GITHUB_OUTPUT" \
-            --summary "$GITHUB_STEP_SUMMARY"
-
-      - name: Verify the canonical release archive
-        id: source
-        if: steps.eligibility.outputs.publish_ready == 'true' && steps.rotation.outputs.outcome == 'prepared'
-        env:
-          RELEASE_TAG: ${{ steps.watch.outputs.release_tag }}
-        run: |
-          python3 scripts/release_handoff.py verify-source \
-            --source-root "$RUNNER_TEMP/noctalia-overlay" \
-            --watch-result "$RUNNER_TEMP/noctalia-release.json" \
-            --release-tag "$RELEASE_TAG" \
-            --distdir "$RUNNER_TEMP/noctalia-distfiles" \
-            --evidence "$RUNNER_TEMP/noctalia-source.json"
-
-      - name: Generate Manifest and run pkgcheck
-        id: gentoo
-        if: steps.source.outcome == 'success'
-        env:
-          RELEASE_TAG: ${{ steps.watch.outputs.release_tag }}
-        run: python3 scripts/gentoo_validate.py
-
-      - name: Verify the Manifest and retained fallback
-        id: manifest
-        if: steps.gentoo.outcome == 'success'
-        env:
-          FALLBACK_VERSION: ${{ steps.rotation.outputs.fallback_version }}
-        run: |
-          python3 scripts/release_handoff.py verify-manifest \
-            --source-root "$RUNNER_TEMP/noctalia-overlay" \
-            --repository-root "$GITHUB_WORKSPACE" \
-            --fallback-version "$FALLBACK_VERSION" \
-            --distdir "$RUNNER_TEMP/noctalia-distfiles" \
-            --evidence "$RUNNER_TEMP/noctalia-source.json"
-
-      - name: Create release handoff
-        id: handoff
-        if: steps.manifest.outcome == 'success'
-        env:
-          RELEASE_TAG: ${{ steps.watch.outputs.release_tag }}
-          REMOVED_VERSION: ${{ steps.rotation.outputs.removed_version }}
-          FALLBACK_VERSION: ${{ steps.rotation.outputs.fallback_version }}
-          CANDIDATE_VERSION: ${{ steps.rotation.outputs.candidate_version }}
-        run: |
-          python3 scripts/release_handoff.py create \
-            --source-root "$RUNNER_TEMP/noctalia-overlay" \
-            --destination "$RUNNER_TEMP/release-handoff" \
-            --watch-result "$RUNNER_TEMP/noctalia-release.json" \
-            --release-tag "$RELEASE_TAG" \
-            --base-commit "$GITHUB_SHA" \
-            --removed-version "$REMOVED_VERSION" \
-            --fallback-version "$FALLBACK_VERSION" \
-            --candidate-version "$CANDIDATE_VERSION"
-
-      - name: Upload release handoff
-        id: upload
-        if: steps.handoff.outcome == 'success'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: release-handoff-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/release-handoff
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Mark release handoff ready
-        id: ready
-        if: >-
-          steps.checkout.outcome == 'success' &&
-          steps.watch.outcome == 'success' &&
-          steps.unit_tests.outcome == 'success' &&
-          steps.rotation.outcome == 'success' &&
-          steps.source.outcome == 'success' &&
-          steps.gentoo.outcome == 'success' &&
-          steps.manifest.outcome == 'success' &&
-          steps.handoff.outcome == 'success' &&
-          steps.upload.outcome == 'success'
-        env:
-          UPLOADED_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          UPLOADED_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
-        run: |
-          python3 scripts/release_handoff.py ready \
-            --handoff-root "$RUNNER_TEMP/release-handoff" \
-            --evidence "$RUNNER_TEMP/noctalia-source.json"
-
-      - name: Require readiness for an eligible release
-        if: success() && steps.watch.outputs.outcome == 'release-available' && steps.ready.outputs.readiness == ''
-        run: python3 scripts/release_handoff.py require-readiness
-
-      - name: Report preparation gate outcomes
-        if: always()
-        env:
-          DISCOVERY: ${{ steps.watch.outcome }}
-          UNIT_TESTS: ${{ steps.unit_tests.outcome }}
-          ROTATION_STEP: ${{ steps.rotation.outcome }}
-          SOURCE: ${{ steps.source.outcome }}
-          GENTOO: ${{ steps.gentoo.outcome }}
-          MANIFEST: ${{ steps.manifest.outcome }}
-          HANDOFF: ${{ steps.handoff.outcome }}
-          UPLOAD: ${{ steps.upload.outcome }}
-          READY: ${{ steps.ready.outcome }}
-        run: python3 scripts/release_handoff.py report-gates
-
-  publish:
-    name: Publish a stable Noctalia release
-    needs: prepare
-    if: >-
-      github.repository == 'vovanbl411/noctalia-overlay' &&
-      github.ref == 'refs/heads/main' &&
-      github.workflow_ref == 'vovanbl411/noctalia-overlay/.github/workflows/release-watcher.yml@refs/heads/main' &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-      !inputs.dry_run &&
-      needs.prepare.result == 'success' &&
-      needs.prepare.outputs.readiness != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  update:
+    name: Update
+    needs: discover
+    if: needs.discover.outputs.has_update == 'true' && github.repository == 'vovanbl411/noctalia-overlay' && github.ref == 'refs/heads/main'
     permissions:
+      actions: read
       contents: write
       pull-requests: write
-    env:
-      DRY_RUN: ${{ inputs.dry_run || false }}
-      PREPARE_RESULT: ${{ needs.prepare.result }}
-      PREPARE_READY: ${{ needs.prepare.outputs.readiness }}
-    steps:
-      - name: Check out the trusted release base
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Verify trusted publication context and prepare attempt
-        id: preflight
-        run: python3 scripts/publish_release.py preflight --repository-root "$GITHUB_WORKSPACE"
-
-      - name: Download exact release handoff
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          artifact-ids: ${{ steps.preflight.outputs.artifact_id }}
-          path: ${{ runner.temp }}/release-handoff-download
-          digest-mismatch: error
-          skip-decompress: true
-
-      - name: Validate the handoff and publish a Draft PR
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 scripts/publish_release.py publish \
-            --repository-root "$GITHUB_WORKSPACE" \
-            --download "$RUNNER_TEMP/release-handoff-download" \
-            --handoff-root "$RUNNER_TEMP/release-handoff"
+    uses: ./.github/workflows/release-update.yml
+    with:
+      release_tag: ${{ needs.discover.outputs.release_tag }}
+      commit: ${{ needs.discover.outputs.commit }}
+      tag_object: ${{ needs.discover.outputs.tag_object }}
+      dry_run: ${{ inputs.dry_run || false }}

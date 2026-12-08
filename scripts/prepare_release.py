@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
-"""Prepare a Noctalia release rotation without talking to GitHub."""
-
+"""Prepare and validate one stable release in a disposable workspace."""
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
+import io
+import stat
+import json
+import os
 import shutil
+import subprocess
 import sys
+import tarfile
+import tempfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-SCRIPT_DIRECTORY = str(Path(__file__).parent)
-if SCRIPT_DIRECTORY not in sys.path:
-    sys.path.insert(0, SCRIPT_DIRECTORY)
+from gentoo_validate import validate as validate_gentoo
+from overlay_policy import OverlayPolicyError, Version, overlay_state, parse_version, update_readme_versions, validate_overlay, version_text
+from release_handoff import MANIFEST, SHA, archive_integrity, candidate_hashes, canonical_version, distfile, ebuild, git, require, sha256, verify_checkout, verify_manifest
+from watch_release import UPSTREAM, gh_api, resolve_tag
 
-from overlay_policy import (
-    OverlayPolicyError,
-    Version,
-    overlay_state,
-    parse_version,
-    update_readme_versions,
-    validate_overlay,
-    version_text,
-)
+SOURCE_URI = 'SRC_URI="https://github.com/noctalia-dev/noctalia/archive/v${PV}.tar.gz -> ${P}.tar.gz"'
+PACKAGING_FILES = ("PACKAGING.md", "meson.build", "meson_options.txt")
 
 
 @dataclass(frozen=True)
@@ -85,64 +88,192 @@ def prepare_release(
     return PrepareResult("prepared", rotation)
 
 
-def summary_lines(result: PrepareResult) -> tuple[str, ...]:
-    """Return GitHub Step Summary lines for a prepared or dry-run rotation."""
-    if result.rotation is None:
-        return ("## Noctalia release preparation", "", "- Result: `up-to-date`")
-    rotation = result.rotation
-    description = (
-        "Planned rotation (package files unchanged)"
-        if result.outcome == "dry-run"
-        else "Completed rotation"
-    )
-    return (
-        "## Noctalia release preparation",
-        "",
-        f"- Result: `{result.outcome}` — {description}",
-        f"- Old fallback: `{version_text(rotation.removed)}`",
-        f"- Fallback after rotation: `{version_text(rotation.fallback)}`",
-        f"- Candidate: `{version_text(rotation.candidate)}`",
-    )
+def upstream_tag(tag: str, commit: str = "", tag_object: str = "") -> dict:
+    canonical_version(tag)
+    identity = resolve_tag(tag)
+    if commit:
+        require(identity["target_commit_sha"] == commit and (identity["tag_object_sha"] or "") == tag_object,
+                "Upstream tag changed after discovery.")
+    verification = identity.pop("verification")
+    if identity["tag_object_sha"]:
+        require(isinstance(verification, dict) and type(verification.get("verified")) is bool
+                and isinstance(verification.get("reason"), str) and bool(verification["reason"]),
+                "Invalid GitHub signature verification metadata.")
+        verified, reason = verification["verified"], verification["reason"]
+        require((verified and reason == "valid") or (not verified and reason not in {"valid", "not-applicable"}),
+                "Inconsistent tag verification result.")
+        if verified:
+            payload = verification.get("payload")
+            require(isinstance(payload, str) and payload.splitlines()[:3] == [
+                f"object {identity['target_commit_sha']}", "type commit", f"tag {tag}"],
+                "GitHub verified payload does not identify this tag and commit.")
+    else:
+        verified, reason = False, "not-applicable"
+    return {"tag": tag, **identity, "signature_verified": verified, "verification_reason": reason}
 
 
-def write_github_output(path: Path, result: PrepareResult) -> None:
-    """Write simple workflow outputs without exposing untrusted values to shell."""
-    lines = [f"outcome={result.outcome}"]
-    if result.rotation is not None:
-        lines.extend(
-            (
-                f"removed_version={version_text(result.rotation.removed)}",
-                f"fallback_version={version_text(result.rotation.fallback)}",
-                f"candidate_version={version_text(result.rotation.candidate)}",
+def upstream_version(commit: str, version: str) -> None:
+    payload = gh_api(f"repos/{UPSTREAM}/contents/VERSION", f"ref={commit}")
+    require(isinstance(payload, dict) and payload.get("type") == "file" and payload.get("encoding") == "base64",
+            "Invalid upstream VERSION response.")
+    content = base64.b64decode("".join(payload["content"].split()), validate=True).decode()
+    require(content in (version, version + "\n", version + "\r\n"), "Upstream VERSION differs from release.")
+
+
+def packaging_blobs(commit: str) -> dict:
+    obj = gh_api(f"repos/{UPSTREAM}/git/commits/{commit}")
+    require(isinstance(obj, dict) and obj.get("sha") == commit, "Unexpected upstream commit.")
+    tree = obj["tree"]["sha"]
+    require(isinstance(tree, str) and SHA.fullmatch(tree) is not None, "Invalid tree SHA.")
+    payload = gh_api(f"repos/{UPSTREAM}/git/trees/{tree}")
+    require(isinstance(payload, dict) and payload.get("sha") == tree
+            and payload.get("truncated") is False and isinstance(payload.get("tree"), list), "Incomplete upstream tree.")
+    files = {}
+    for entry in payload["tree"]:
+        name = entry["path"]
+        if name in PACKAGING_FILES:
+            require(name not in files and entry["type"] == "blob" and SHA.fullmatch(entry["sha"]) is not None,
+                    "Invalid packaging file identity.")
+            files[name] = entry["sha"]
+    return files
+
+
+def inspect_upstream(tag: str, current: str, commit: str, tag_object: str) -> dict:
+    release = gh_api(f"repos/{UPSTREAM}/releases/tags/{tag}")
+    require(isinstance(release, dict) and release.get("tag_name") == tag
+            and release.get("draft") is False and release.get("prerelease") is False,
+            "Not a stable upstream release.")
+    provenance = upstream_tag(tag, commit, tag_object)
+    upstream_version(provenance["target_commit_sha"], canonical_version(tag))
+    previous = upstream_tag(f"v{current}")
+    upstream_version(previous["target_commit_sha"], current)
+    before, after = packaging_blobs(previous["target_commit_sha"]), packaging_blobs(provenance["target_commit_sha"])
+    changes = {name: "unchanged" if before.get(name) == after.get(name) else "modified" for name in PACKAGING_FILES}
+    return {**provenance, "url": source_url(tag), "packaging_changes": changes}
+
+
+def verify_git_archive(path: Path, commit: str) -> None:
+    """Read the whole gzip and tar before accepting Git's early commit-ID result."""
+    try:
+        with tempfile.TemporaryFile() as tar, gzip.open(path, "rb") as compressed:
+            shutil.copyfileobj(compressed, tar)
+            tar.seek(0)
+            with tarfile.open(fileobj=tar, mode="r:") as archive:
+                initial_comment = archive.pax_headers.get("comment")
+                for _member in archive:
+                    pass
+                final_comment = archive.pax_headers.get("comment")
+                tar.seek(archive.offset)
+                # tarfile can stop at an invalid header or EOF. Require the tar
+                # terminator and zero-only padding beyond the last parsed member.
+                if tar.read(1024) != bytes(1024) or any(
+                    any(block) for block in iter(lambda: tar.read(65536), b"")
+                ):
+                    raise OverlayPolicyError("Source tar is incomplete or has invalid trailing data.")
+            tar.seek(0)
+            # Git intentionally reads only a prefix. A seekable file avoids SIGPIPE.
+            result = subprocess.run(
+                ["git", "get-tar-commit-id"], stdin=tar, capture_output=True, check=False
             )
-        )
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except (EOFError, OSError, tarfile.TarError, zlib.error) as error:
+        raise OverlayPolicyError("Source gzip/tar integrity check failed.") from error
+    if (
+        result.returncode or result.stdout != (commit + "\n").encode("ascii")
+        or initial_comment != commit or final_comment != commit
+    ):
+        raise OverlayPolicyError("Source tar commit ID is missing, malformed or different from discovery.")
+
+
+def source_url(tag: str) -> str:
+    return f"https://github.com/{UPSTREAM}/archive/{tag}.tar.gz"
+
+
+def download_source(tag: str, commit: str, path: Path) -> dict:
+    url = source_url(tag)
+    result = subprocess.run(["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
+                             "--max-redirs", "3", "--proto", "=https", "--proto-redir", "=https",
+                             "--max-time", "180", "--output", str(path), "--write-out", "%{url_effective}", url],
+                            check=True, capture_output=True, text=True)
+    require(result.stdout in {url, f"https://codeload.github.com/{UPSTREAM}/tar.gz/refs/tags/{tag}",
+                              f"https://codeload.github.com/{UPSTREAM}/tar.gz/{tag}"}, "Unexpected archive URL.")
+    verify_git_archive(path, commit)
+    return archive_integrity(path)
+
+
+def workspace_snapshot(root: Path) -> dict:
+    """Check that Gentoo did not modify the tested overlay except its Manifest."""
+    files = {}
+    for path in root.rglob("*"):
+        mode = path.lstat().st_mode
+        require(stat.S_ISREG(mode) or stat.S_ISDIR(mode), f"Unexpected workspace entry: {path.name}")
+        relative = path.relative_to(root)
+        if stat.S_ISREG(mode) and relative != MANIFEST:
+            files[str(relative)] = (sha256(path.read_bytes()), stat.S_IMODE(mode))
+    return files
+
+
+def prepare(root: Path, tag: str, commit: str, tag_object: str, dry_run: bool, env: dict) -> None:
+    base = env["GITHUB_SHA"]
+    verify_checkout(root, base)
+    version = canonical_version(tag)
+    state = validate_overlay(root)
+    current = version_text(state.current.version)
+    require(parse_version(version) > parse_version(current), "Release is not newer than the packaged version.")
+    require(not tag_object or bool(commit), "Tag object requires an expected commit.")
+    if "/release-watcher.yml@" in env.get("GITHUB_WORKFLOW_REF", ""):
+        require(bool(commit), "Watcher must provide the expected commit.")
+    source = inspect_upstream(tag, current, commit, tag_object)
+    print(f"Candidate {tag} at {source['target_commit_sha']}; retain {current}")
+    if dry_run:
+        with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+            print(f"Dry-run: remove {version_text(state.fallback.version)}, retain {current}, add {version}.", file=summary)
+            print("Source archive, Gentoo validation, artifact and Publish: not run.", file=summary)
+        return
+    temp = Path(env["RUNNER_TEMP"])
+    workspace = temp / "noctalia-overlay"
+    workspace.mkdir()
+    # The archive is from the trusted, clean checkout; no .git or credentials.
+    with tarfile.open(fileobj=io.BytesIO(git(root, "archive", base))) as archive:
+        require(all(member.isfile() or member.isdir() for member in archive.getmembers()), "Checkout contains links or special files.")
+        archive.extractall(workspace, filter="data")
+    rotation = prepare_release(workspace, parse_version(version), dry_run=False).rotation
+    require(rotation is not None, "Missing rotation.")
+    require(SOURCE_URI in (workspace / ebuild(version)).read_text().splitlines(), "Unexpected SRC_URI.")
+    before = workspace_snapshot(workspace)
+    distdir = temp / "noctalia-distfiles"
+    distdir.mkdir()
+    path = distdir / distfile(version)
+    integrity = download_source(tag, source["target_commit_sha"], path)
+    validate_gentoo({**env, "RELEASE_TAG": tag})
+    require(archive_integrity(path) == integrity, "Distfile changed during Gentoo checks.")
+    verify_manifest((workspace / MANIFEST).read_bytes(), (root / MANIFEST).read_bytes(), version, current, integrity)
+    after = candidate_hashes(workspace, version)
+    require(workspace_snapshot(workspace) == before, "Gentoo changed overlay files other than Manifest.")
+    require((workspace / ebuild(current)).read_bytes() == (root / ebuild(current)).read_bytes(), "Fallback ebuild changed.")
+    validate_overlay(workspace)
+    evidence = {"base": base, "run": env["GITHUB_RUN_ID"], "attempt": env["GITHUB_RUN_ATTEMPT"],
+                "tag": tag, "source": source, "archive": integrity, "files": after}
+    handoff = temp / "release-handoff"
+    handoff.mkdir()
+    (handoff / "release.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    shutil.copyfile(workspace / MANIFEST, handoff / "Manifest")
+    with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+        summary.write(f"\nSource, rotation, Manifest and pkgcheck: passed.\n\n```json\n{json.dumps(evidence, indent=2)}\n```\n")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repository-root", type=Path, default=Path.cwd())
     parser.add_argument("--release-tag", required=True)
+    parser.add_argument("--commit", default="")
+    parser.add_argument("--tag-object", default="")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--github-output", type=Path)
-    parser.add_argument("--summary", type=Path)
     args = parser.parse_args()
-
     try:
-        tag = args.release_tag
-        if not tag.startswith("v"):
-            raise OverlayPolicyError(f"Not a stable Noctalia tag: {tag}.")
-        result = prepare_release(
-            args.repository_root, parse_version(tag[1:]), dry_run=args.dry_run
-        )
-        if args.github_output is not None:
-            write_github_output(args.github_output, result)
-        if args.summary is not None:
-            with args.summary.open("a", encoding="utf-8") as summary:
-                summary.write("\n".join(summary_lines(result)) + "\n")
+        prepare(args.repository_root, args.release_tag, args.commit, args.tag_object, args.dry_run, dict(os.environ))
         return 0
-    except OverlayPolicyError as error:
-        print(f"Release preparation error: {error}", file=sys.stderr)
+    except (OverlayPolicyError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f"Prepare failed: {error}", file=sys.stderr)
         return 1
 
 
