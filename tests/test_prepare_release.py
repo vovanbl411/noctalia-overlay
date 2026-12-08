@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -53,13 +54,14 @@ class PrepareNoctaliaReleaseTests(unittest.TestCase):
         arguments = [
             str(SCRIPT_PATH),
             "--repository-root", str(self.root),
-            "--release-tag", "v5.2.0",
+            "--watch-result", str(self.root / "watch.json"),
+            "--upstream-evidence", str(self.root / "upstream.json"),
             "--github-output", str(output),
             "--summary", str(summary),
         ]
         if dry_run:
             arguments.append("--dry-run")
-        with patch.object(sys, "argv", arguments):
+        with patch.object(sys, "argv", arguments), patch.object(PREPARE, "inspect_upstream", return_value={"release": {"tag": "v5.2.0"}}):
             self.assertEqual(PREPARE.main(), 0)
         return dict(line.split("=", 1) for line in output.read_text().splitlines()), summary.read_text()
 
@@ -100,7 +102,7 @@ class PrepareNoctaliaReleaseTests(unittest.TestCase):
         after = {
             path.relative_to(self.root): path.read_bytes()
             for path in self.root.rglob("*")
-            if path.is_file() and path.name not in {"github-output", "summary"}
+            if path.is_file() and path.name not in {"github-output", "summary", "upstream.json"}
         }
         self.assertEqual(outputs, {
             "outcome": "dry-run",
@@ -111,13 +113,62 @@ class PrepareNoctaliaReleaseTests(unittest.TestCase):
         self.assertIn("`dry-run` — Planned rotation (package files unchanged)", summary)
         self.assertEqual(after, before)
 
+    def test_inspect_upstream_checks_exact_ids_and_packaging(self) -> None:
+        sha, previous, tree1, tree2 = (letter * 40 for letter in "abcd")
+        tag = "v5.2.0"
+        watch = self.root / "watch.json"
+        watch.write_text(json.dumps({"outcome": "release-available", "packaged_version": "5.1.0",
+            "release": {"tag": tag, "version": [5, 2, 0],
+                        "url": f"https://github.com/noctalia-dev/noctalia/releases/tag/{tag}",
+                        "tag_object_sha": None, "target_commit_sha": sha}}))
+        responses = [
+            {"ref": "refs/tags/v5.2.0", "object": {"type": "commit", "sha": sha}},
+            {"type": "file", "encoding": "base64", "content": "NS4yLjAK"},
+            {"ref": "refs/tags/v5.1.0", "object": {"type": "commit", "sha": previous}},
+            {"type": "file", "encoding": "base64", "content": "NS4xLjAK"},
+            {"sha": previous, "tree": {"sha": tree1}},
+            {"sha": tree1, "truncated": False, "tree": [{"path": "meson.build", "type": "blob", "sha": sha}]},
+            {"sha": sha, "tree": {"sha": tree2}},
+            {"sha": tree2, "truncated": False, "tree": [{"path": "meson.build", "type": "blob", "sha": previous}]},
+        ]
+        with patch.object(PREPARE, "gh_api", side_effect=responses) as api:
+            evidence = PREPARE.inspect_upstream(self.root, watch)
+        self.assertEqual(evidence["provenance"]["target_commit_sha"], sha)
+        self.assertEqual(evidence["packaging_changes"]["meson.build"], "modified")
+        self.assertIn(f"ref={sha}", api.call_args_list[1].args)
+
+    def test_rejects_moved_tag(self) -> None:
+        with patch.object(PREPARE, "gh_api", return_value={"ref": "refs/tags/v5.2.0",
+             "object": {"type": "commit", "sha": "b" * 40}}):
+            with self.assertRaisesRegex(PREPARE.OverlayPolicyError, "identity"):
+                PREPARE.upstream_tag("v5.2.0", "a" * 40, None, compare_object=True)
+
+    def test_verified_annotated_tag_requires_matching_signed_payload(self) -> None:
+        sha, tag_sha = "a" * 40, "b" * 40
+        ref = {"ref": "refs/tags/v5.2.0", "object": {"type": "tag", "sha": tag_sha}}
+        annotated = {"sha": tag_sha, "tag": "v5.2.0", "object": {"type": "commit", "sha": sha},
+                     "verification": {"verified": True, "reason": "valid", "verified_at": None,
+                                      "signature": "-----BEGIN PGP SIGNATURE-----\n\nAQID\n-----END PGP SIGNATURE-----\n",
+                                      "payload": f"object {sha}\ntype commit\ntag v5.2.0\n\nrelease"}}
+        with patch.object(PREPARE, "gh_api", side_effect=[ref, annotated]):
+            result = PREPARE.upstream_tag("v5.2.0", sha, tag_sha, compare_object=True)
+        self.assertTrue(result["verification"]["verified"])
+        annotated["verification"]["payload"] = "object wrong\ntype commit\ntag v5.2.0\n\nrelease"
+        with patch.object(PREPARE, "gh_api", side_effect=[ref, annotated]):
+            with self.assertRaisesRegex(PREPARE.OverlayPolicyError, "signature metadata"):
+                PREPARE.upstream_tag("v5.2.0", sha, tag_sha, compare_object=True)
+
+    def test_rejects_wrong_upstream_version(self) -> None:
+        with patch.object(PREPARE, "gh_api", return_value={"type": "file", "encoding": "base64", "content": "NS4xLjAK"}):
+            with self.assertRaisesRegex(PREPARE.OverlayPolicyError, "does not match"):
+                PREPARE.upstream_version("a" * 40, (5, 2, 0))
+
     def test_second_run_is_up_to_date_after_rotation(self) -> None:
         PREPARE.prepare_release(self.root, (5, 2, 0), dry_run=False)
 
-        outputs, summary = self.run_rotation_cli(dry_run=False)
+        result = PREPARE.prepare_release(self.root, (5, 2, 0), dry_run=False)
 
-        self.assertEqual(outputs, {"outcome": "up-to-date"})
-        self.assertIn("`up-to-date`", summary)
+        self.assertEqual(result.outcome, "up-to-date")
         self.assertEqual(
             self.stable_filenames(), ["noctalia-5.1.0.ebuild", "noctalia-5.2.0.ebuild"]
         )
