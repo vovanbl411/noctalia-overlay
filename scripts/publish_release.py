@@ -25,13 +25,13 @@ from release_handoff import (
     verify_checkout,
     version_path,
 )
-from watch_noctalia_release import GitHubClient, WatcherError
+from watch_release import GitHubClient, WatcherError
 
 
 REPOSITORY = "vovanbl411/noctalia-overlay"
 REMOTE_URL = f"https://github.com/{REPOSITORY}.git"
 MAIN_REF = "refs/heads/main"
-WORKFLOW_REF = f"{REPOSITORY}/.github/workflows/noctalia-release-watcher.yml@{MAIN_REF}"
+WORKFLOW_REF = f"{REPOSITORY}/.github/workflows/release-watcher.yml@{MAIN_REF}"
 
 
 def publication_preflight(root: Path, env: Mapping[str, str]) -> dict:

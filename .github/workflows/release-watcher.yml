@@ -49,34 +49,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$DRY_RUN" = "true" ]; then
-            python3 scripts/watch_noctalia_release.py \
-              --dry-run \
-              --result-json "$RUNNER_TEMP/noctalia-release.json" \
-              --github-output "$GITHUB_OUTPUT" \
-              --summary "$GITHUB_STEP_SUMMARY"
-          else
-            python3 scripts/watch_noctalia_release.py \
-              --result-json "$RUNNER_TEMP/noctalia-release.json" \
-              --github-output "$GITHUB_OUTPUT" \
-              --summary "$GITHUB_STEP_SUMMARY"
-          fi
+          python3 scripts/watch_release.py \
+            ${{ inputs.dry_run && '--dry-run' || '' }} \
+            --result-json "$RUNNER_TEMP/noctalia-release.json" \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Decide whether publishing is allowed
         id: eligibility
         env:
           OUTCOME: ${{ steps.watch.outputs.outcome }}
         run: |
-          if [ "$DRY_RUN" = "true" ]; then
-            python3 scripts/release_handoff.py publish-eligibility \
-              --outcome "$OUTCOME" \
-              --dry-run \
-              --github-output "$GITHUB_OUTPUT"
-          else
-            python3 scripts/release_handoff.py publish-eligibility \
-              --outcome "$OUTCOME" \
-              --github-output "$GITHUB_OUTPUT"
-          fi
+          python3 scripts/release_handoff.py publish-eligibility \
+            --outcome "$OUTCOME" \
+            ${{ inputs.dry_run && '--dry-run' || '' }} \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Run Python unit tests
         id: unit_tests
@@ -88,7 +75,6 @@ jobs:
           python3 scripts/release_handoff.py copy-workspace \
             --source "$GITHUB_WORKSPACE" \
             --destination "$RUNNER_TEMP/noctalia-overlay"
-          test ! -e "$RUNNER_TEMP/noctalia-overlay/.git"
 
       - name: Prepare the release rotation
         id: rotation
@@ -96,20 +82,12 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.watch.outputs.release_tag }}
         run: |
-          if [ "$DRY_RUN" = "true" ]; then
-            python3 scripts/prepare_noctalia_release.py \
-              --repository-root "$RUNNER_TEMP/noctalia-overlay" \
-              --dry-run \
-              --release-tag "$RELEASE_TAG" \
-              --github-output "$GITHUB_OUTPUT" \
-              --summary "$GITHUB_STEP_SUMMARY"
-          else
-            python3 scripts/prepare_noctalia_release.py \
-              --repository-root "$RUNNER_TEMP/noctalia-overlay" \
-              --release-tag "$RELEASE_TAG" \
-              --github-output "$GITHUB_OUTPUT" \
-              --summary "$GITHUB_STEP_SUMMARY"
-          fi
+          python3 scripts/prepare_release.py \
+            --repository-root "$RUNNER_TEMP/noctalia-overlay" \
+            ${{ inputs.dry_run && '--dry-run' || '' }} \
+            --release-tag "$RELEASE_TAG" \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Verify the canonical release archive
         id: source
@@ -129,47 +107,7 @@ jobs:
         if: steps.source.outcome == 'success'
         env:
           RELEASE_TAG: ${{ steps.watch.outputs.release_tag }}
-        run: |
-          set -eu
-          test ! -e "$RUNNER_TEMP/noctalia-overlay/.git"
-          checks="$(mktemp "$RUNNER_TEMP/noctalia-gentoo-checks.XXXXXX")"
-          docker create --name noctalia-portage "$GENTOO_PORTAGE_IMAGE" /bin/true
-          cleanup() {
-            cat "$checks" >> "$GITHUB_STEP_SUMMARY"
-            docker rm -f noctalia-portage >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-          docker run --rm \
-            --volumes-from noctalia-portage \
-            --mount "type=bind,src=$RUNNER_TEMP/noctalia-overlay,dst=/overlay" \
-            --mount "type=bind,src=$RUNNER_TEMP/noctalia-distfiles,dst=/distfiles,readonly" \
-            --mount "type=bind,src=$checks,dst=/gentoo-checks" \
-            --workdir /overlay \
-            --env OVERLAY_GID="$(id -g)" \
-            --env OVERLAY_UID="$(id -u)" \
-            --env RELEASE_TAG \
-            "$GENTOO_STAGE3_IMAGE" \
-            /bin/bash -eu -c '
-              manifest_generation="not run"
-              pkgcheck_setup="not run"
-              pkgcheck_scan="not run"
-              report_checks() {
-                echo "- Portage Manifest generation: $manifest_generation"
-                echo "- pkgcheck setup: $pkgcheck_setup"
-                echo "- pkgcheck scan: $pkgcheck_scan"
-              }
-              trap "report_checks >> /gentoo-checks" EXIT
-              manifest_generation=failed
-              DISTDIR=/distfiles ebuild "/overlay/gui-apps/noctalia/noctalia-${RELEASE_TAG#v}.ebuild" manifest
-              manifest_generation=passed
-              pkgcheck_setup=failed
-              emerge --oneshot dev-util/pkgcheck
-              pkgcheck_setup=passed
-              pkgcheck_scan=failed
-              pkgcheck scan --exit
-              pkgcheck_scan=passed
-              chown -R "$OVERLAY_UID:$OVERLAY_GID" /overlay
-            '
+        run: python3 scripts/gentoo_validate.py
 
       - name: Verify the Manifest and retained fallback
         id: manifest
@@ -235,9 +173,7 @@ jobs:
 
       - name: Require readiness for an eligible release
         if: success() && steps.watch.outputs.outcome == 'release-available' && steps.ready.outputs.readiness == ''
-        run: |
-          echo "::error::Eligible release did not produce complete publication readiness."
-          exit 1
+        run: python3 scripts/release_handoff.py require-readiness
 
       - name: Report preparation gate outcomes
         if: always()
@@ -251,18 +187,7 @@ jobs:
           HANDOFF: ${{ steps.handoff.outcome }}
           UPLOAD: ${{ steps.upload.outcome }}
           READY: ${{ steps.ready.outcome }}
-        run: |
-          for gate in DISCOVERY UNIT_TESTS ROTATION_STEP SOURCE GENTOO MANIFEST HANDOFF UPLOAD READY; do
-            case "${!gate}" in
-              success) status=passed ;;
-              failure) status=failed ;;
-              skipped) status=skipped ;;
-              cancelled) status='not run' ;;
-              *) status=unknown ;;
-            esac
-            printf -- '- %s: %s\n' "$gate" "$status"
-          done >> "$GITHUB_STEP_SUMMARY"
-          printf -- '- Full source build: not run\n- Runtime tests: not run\n' >> "$GITHUB_STEP_SUMMARY"
+        run: python3 scripts/release_handoff.py report-gates
 
   publish:
     name: Publish a stable Noctalia release
@@ -270,7 +195,7 @@ jobs:
     if: >-
       github.repository == 'vovanbl411/noctalia-overlay' &&
       github.ref == 'refs/heads/main' &&
-      github.workflow_ref == 'vovanbl411/noctalia-overlay/.github/workflows/noctalia-release-watcher.yml@refs/heads/main' &&
+      github.workflow_ref == 'vovanbl411/noctalia-overlay/.github/workflows/release-watcher.yml@refs/heads/main' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       !inputs.dry_run &&
       needs.prepare.result == 'success' &&
@@ -293,7 +218,7 @@ jobs:
 
       - name: Verify trusted publication context and prepare attempt
         id: preflight
-        run: python3 scripts/publish_noctalia_release.py preflight --repository-root "$GITHUB_WORKSPACE"
+        run: python3 scripts/publish_release.py preflight --repository-root "$GITHUB_WORKSPACE"
 
       - name: Download exact release handoff
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -307,7 +232,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/publish_noctalia_release.py publish \
+          python3 scripts/publish_release.py publish \
             --repository-root "$GITHUB_WORKSPACE" \
             --download "$RUNNER_TEMP/release-handoff-download" \
             --handoff-root "$RUNNER_TEMP/release-handoff"

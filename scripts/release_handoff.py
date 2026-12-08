@@ -862,6 +862,20 @@ def validate_and_apply_candidate(
             raise HandoffError(f"{name} differs from the expected generated README.")
 
 
+GATE_NAMES = (
+    "DISCOVERY", "UNIT_TESTS", "ROTATION_STEP", "SOURCE", "GENTOO",
+    "MANIFEST", "HANDOFF", "UPLOAD", "READY",
+)
+
+
+def report_gates(env: Mapping[str, str]) -> None:
+    statuses = {"success": "passed", "failure": "failed", "skipped": "skipped", "cancelled": "not run"}
+    lines = [f"- {gate}: {statuses.get(env.get(gate, ''), 'unknown')}" for gate in GATE_NAMES]
+    lines.extend(("- Full source build: not run", "- Runtime tests: not run"))
+    with Path(env["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+        summary.write("\n".join(lines) + "\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -906,9 +920,17 @@ def main() -> int:
     ready_parser.add_argument("--handoff-root", type=Path, required=True)
     ready_parser.add_argument("--evidence", type=Path, required=True)
 
+    subparsers.add_parser("require-readiness")
+    subparsers.add_parser("report-gates")
+
     args = parser.parse_args()
     try:
-        if args.command == "copy-workspace":
+        if args.command == "require-readiness":
+            print("::error::Eligible release did not produce complete publication readiness.")
+            return 1
+        elif args.command == "report-gates":
+            report_gates(os.environ)
+        elif args.command == "copy-workspace":
             copy_sanitized_workspace(args.source, args.destination)
         elif args.command == "publish-eligibility":
             ready = publish_is_required(args.outcome, args.dry_run)

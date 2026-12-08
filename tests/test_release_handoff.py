@@ -22,6 +22,24 @@ sys.modules[SPEC.name] = HANDOFF
 SPEC.loader.exec_module(HANDOFF)
 
 
+class GateReportTests(unittest.TestCase):
+    def test_report_distinguishes_failure_skipped_and_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            summary = Path(temp) / "summary"
+            HANDOFF.report_gates({"GITHUB_STEP_SUMMARY": str(summary), "DISCOVERY": "success",
+                                  "UNIT_TESTS": "failure", "SOURCE": "skipped", "READY": "cancelled"})
+            report = summary.read_text()
+            for line in ("DISCOVERY: passed", "UNIT_TESTS: failed", "SOURCE: skipped",
+                         "READY: not run", "GENTOO: unknown", "Runtime tests: not run"):
+                self.assertIn(line, report)
+
+    def test_require_readiness_fails_when_invoked(self) -> None:
+        result = subprocess.run([sys.executable, str(SCRIPT_PATH), "require-readiness"],
+                                capture_output=True, text=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not produce complete publication readiness", result.stdout)
+
+
 def write_overlay(root: Path, versions: tuple[str, str]) -> None:
     package_directory = root / "gui-apps" / "noctalia"
     package_directory.mkdir(parents=True)

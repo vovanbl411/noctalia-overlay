@@ -3,8 +3,9 @@
 ## Sources of truth and scope
 
 - `main` is the accepted package state. Read ebuilds, `Manifest`, `metadata/`
-  and `profiles/` for packaging facts. Check the [release workflow](.github/workflows/noctalia-release-watcher.yml)
+  and `profiles/` for packaging facts. Check the [release workflow](.github/workflows/release-watcher.yml)
   and scripts for automation behavior. Unit tests live in `tests/`.
+- The current implementation targets [Gentoo Overlay Standard v0.4](https://github.com/vovanbl411/gentoo-overlay-standard/blob/d083f2480bbb7426894c793b2a0f050f78f566d0/STANDARD.md). Adoption and selection as a reference require a separate owner decision.
 - The pilot targets the Release profile of [Gentoo Overlay Standard v0.1](https://github.com/vovanbl411/gentoo-overlay-standard/blob/212d0b66de2bb2bba1d9f97cc4f6a156b1e91ef8/STANDARD.md).
   Adoption under S2 requires a separate owner decision. The
   [v0.2 draft](https://github.com/vovanbl411/gentoo-overlay-standard/blob/b90ec059d72fd5d55e9b0f1e47ba11acac7089b0/STANDARD.md)
@@ -24,10 +25,11 @@
 ## Automation modules
 
 - [overlay_policy.py](scripts/overlay_policy.py) reads state and verifies packaging policy.
-- [watch_noctalia_release.py](scripts/watch_noctalia_release.py) discovers releases and provides the GitHub API client.
-- [prepare_noctalia_release.py](scripts/prepare_noctalia_release.py) plans and applies the package rotation.
+- [watch_release.py](scripts/watch_release.py) discovers releases and provides the GitHub API client.
+- [prepare_release.py](scripts/prepare_release.py) plans and applies the package rotation.
 - [release_handoff.py](scripts/release_handoff.py) verifies source, Manifest, readiness and candidate files.
-- [publish_noctalia_release.py](scripts/publish_noctalia_release.py) handles privileged publication.
+- [gentoo_validate.py](scripts/gentoo_validate.py) runs Gentoo checks using the local container script.
+- [publish_release.py](scripts/publish_release.py) handles privileged publication.
 
 Use the Python standard library, four-space indentation, type annotations,
 `snake_case` for functions and variables and `PascalCase` for classes. Keep
