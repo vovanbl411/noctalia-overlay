@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-SCRIPT_PATH = Path(__file__).parents[1] / "scripts" / "prepare_noctalia_release.py"
-SPEC = importlib.util.spec_from_file_location("prepare_noctalia_release", SCRIPT_PATH)
+SCRIPT_PATH = Path(__file__).parents[1] / "scripts" / "prepare_release.py"
+SPEC = importlib.util.spec_from_file_location("prepare_release", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 PREPARE = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PREPARE

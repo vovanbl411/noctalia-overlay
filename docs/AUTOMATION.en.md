@@ -28,19 +28,20 @@ session before merging. Only the merge makes the candidate an accepted version.
 
 ## Source map
 
-The [release workflow](../.github/workflows/noctalia-release-watcher.yml)
+The [release workflow](../.github/workflows/release-watcher.yml)
 sets the order of the steps and passes results between them. Each script
 handles part of that flow.
 
 - [`overlay_policy.py`](../scripts/overlay_policy.py) reads the ebuild
   versions and checks both README tables against them.
-- [`watch_noctalia_release.py`](../scripts/watch_noctalia_release.py)
+- [`watch_release.py`](../scripts/watch_release.py)
   finds the release, establishes tag provenance and supplies the GitHub API client.
-- [`prepare_noctalia_release.py`](../scripts/prepare_noctalia_release.py)
+- [`prepare_release.py`](../scripts/prepare_release.py)
   plans and applies the package rotation.
 - [`release_handoff.py`](../scripts/release_handoff.py) verifies sources,
   the Manifest and transferred files, and records and checks publication readiness.
-- [`publish_noctalia_release.py`](../scripts/publish_noctalia_release.py)
+- [`gentoo_validate.py`](../scripts/gentoo_validate.py) manages Gentoo containers and runs the local container checks.
+- [`publish_release.py`](../scripts/publish_release.py)
   admits the checked candidate and creates the commit, branch and Draft PR.
 
 ## Reading the workflow
@@ -132,7 +133,7 @@ excerpt shows its decision and the release identity.
 
 The step outputs are `outcome`, `release_tag` and `has_update`. The last
 is `true` for `dry-run` and `release-available`. See `watch()` and
-`result_payload()` in the [watcher](../scripts/watch_noctalia_release.py).
+`result_payload()` in the [watcher](../scripts/watch_release.py).
 
 ## Prepare the package rotation
 
@@ -150,8 +151,8 @@ accepted tree and checkout metadata stay outside Gentoo's working copy.
 produced without changing package files, and `prepared` means the
 rotation was applied. When there is a plan, the script also writes
 `removed_version`, `fallback_version` and `candidate_version`.
-[Rotation code](../scripts/prepare_noctalia_release.py) ·
-[Rotation tests](../tests/test_prepare_noctalia_release.py)
+[Rotation code](../scripts/prepare_release.py) ·
+[Rotation tests](../tests/test_prepare_release.py)
 
 ## Validate the archive and Manifest
 
@@ -189,7 +190,7 @@ fallback line with the accepted base. This keeps the bytes Portage
 trusts for rollback unchanged. Candidate preparation validates metadata
 and the source. Dependency resolution, a Noctalia build, installation
 and runtime checks require separate owner actions.
-[Workflow checks](../.github/workflows/noctalia-release-watcher.yml) ·
+[Workflow checks](../.github/workflows/release-watcher.yml) ·
 [Source and Manifest code](../scripts/release_handoff.py)
 
 ## Hand off the result
@@ -228,7 +229,7 @@ the digest, paths, file types and candidate's base before applying it.
 
 ## Publish the Draft PR
 
-Open [`publish_candidate()`](../scripts/publish_noctalia_release.py#L147) and
+Open [`publish_candidate()`](../scripts/publish_release.py#L147) and
 read it top to bottom. The workflow runs `preflight` first to get the
 exact download ID, then `publish` repeats the admission checks.
 
@@ -272,13 +273,13 @@ directories. They need no Portage, tokens or network access.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_prepare_noctalia_release.py -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_prepare_release.py -v
 ```
 
 `discover -s tests` finds tests in `tests/`. `-p` selects one file and
 `-v` shows scenario names. Expect `OK` from both commands. In the second
 run, compare the plan, applied rotation and repeat-run outcomes with
-`prepare_release()` and the [rotation tests](../tests/test_prepare_noctalia_release.py).
+`prepare_release()` and the [rotation tests](../tests/test_prepare_release.py).
 
 ### Preview a rotation on a snapshot
 
@@ -294,7 +295,7 @@ differ from the walkthrough example.
   printf 'Temporary directory: %s\n' "$work"
   mkdir "$work/overlay"
   git archive HEAD | tar -xf - -C "$work/overlay"
-  PYTHONDONTWRITEBYTECODE=1 python3 scripts/prepare_noctalia_release.py \
+  PYTHONDONTWRITEBYTECODE=1 python3 scripts/prepare_release.py \
     --repository-root "$work/overlay" --release-tag v8.2.0 --dry-run \
     --github-output "$work/outputs" --summary "$work/summary"
   cat "$work/outputs" "$work/summary"
@@ -308,13 +309,13 @@ to planning. Expect `outcome=dry-run`, the three versions and the message
 `Planned rotation (package files unchanged)`. The report and copy stay in
 the printed directory. The original checkout and the snapshot's package
 files stay unchanged. Compare the result with `plan_rotation()` and
-`summary_lines()` in the [rotation script](../scripts/prepare_noctalia_release.py).
+`summary_lines()` in the [rotation script](../scripts/prepare_release.py).
 
 ### Trace a publication conflict
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests \
-  -p test_publish_noctalia_release.py -k closed_exact_head_conflict -v
+  -p test_publish_release.py -k closed_exact_head_conflict -v
 ```
 
 `-k` selects tests by a substring of the name. The two scenarios should
@@ -322,6 +323,6 @@ return `OK`. The first checks that a closed PR for the same branch stops
 publication before push. The second introduces that conflict after
 confirmed branch creation and before the Draft PR request. The tests
 create a disposable local Git remote and supply fake GitHub responses.
-Compare the assertions in the [publication tests](../tests/test_publish_noctalia_release.py)
+Compare the assertions in the [publication tests](../tests/test_publish_release.py)
 with `check_pr_conflicts()` and `report_partial_publication()` in
-[Publish](../scripts/publish_noctalia_release.py).
+[Publish](../scripts/publish_release.py).

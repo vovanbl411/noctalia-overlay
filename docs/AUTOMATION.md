@@ -28,19 +28,20 @@ upstream-архива и проверки Gentoo выполняются без �
 
 ## Карта исходников
 
-[Workflow обновления](../.github/workflows/noctalia-release-watcher.yml)
+[Workflow обновления](../.github/workflows/release-watcher.yml)
 задаёт порядок шагов и передаёт результаты между ними. Скрипты выполняют
 узкие части этого потока.
 
 - [`overlay_policy.py`](../scripts/overlay_policy.py) читает версии ebuild
   и сверяет с ними обе таблицы README.
-- [`watch_noctalia_release.py`](../scripts/watch_noctalia_release.py) ищет
+- [`watch_release.py`](../scripts/watch_release.py) ищет
   релиз, устанавливает происхождение тега и содержит клиент GitHub API.
-- [`prepare_noctalia_release.py`](../scripts/prepare_noctalia_release.py)
+- [`prepare_release.py`](../scripts/prepare_release.py)
   планирует и применяет ротацию пакета.
 - [`release_handoff.py`](../scripts/release_handoff.py) проверяет исходники,
   Manifest и передаваемые файлы, записывает и проверяет допуск к публикации.
-- [`publish_noctalia_release.py`](../scripts/publish_noctalia_release.py)
+- [`gentoo_validate.py`](../scripts/gentoo_validate.py) управляет контейнерами Gentoo и запускает локальные проверки внутри контейнера.
+- [`publish_release.py`](../scripts/publish_release.py)
   принимает проверенного кандидата, создаёт коммит, ветку и Draft PR.
 
 ## Как читать workflow
@@ -131,7 +132,7 @@ Lightweight-тег указывает прямо на коммит. Annotated-т
 
 Выходы шага — `outcome`, `release_tag` и `has_update`. Последний равен
 `true` для `dry-run` и `release-available`. Читайте `watch()` и
-`result_payload()` в [Watcher](../scripts/watch_noctalia_release.py).
+`result_payload()` в [Watcher](../scripts/watch_release.py).
 
 ## Prepare — ротация пакета
 
@@ -148,8 +149,8 @@ Workflow передаёт скрипту временную копию без `.
 `dry-run` означает, что план построен без изменения файлов пакета.
 `prepared` означает, что ротация применена. При наличии плана дополнительно
 выдаются `removed_version`, `fallback_version` и `candidate_version`.
-[Код ротации](../scripts/prepare_noctalia_release.py) ·
-[Тесты ротации](../tests/test_prepare_noctalia_release.py)
+[Код ротации](../scripts/prepare_release.py) ·
+[Тесты ротации](../tests/test_prepare_release.py)
 
 ## Validate — от архива к Manifest
 
@@ -186,7 +187,7 @@ DIST noctalia-8.2.0.tar.gz 12345 BLAKE2B <хеш> SHA512 <хеш>
 байты, которым Portage доверяет при откате. Подготовка кандидата
 подтверждает метаданные и источник. Проверка зависимостей, сборка
 Noctalia, установка и работа сеанса требуют отдельных действий владельца.
-[Проверки в workflow](../.github/workflows/noctalia-release-watcher.yml) ·
+[Проверки в workflow](../.github/workflows/release-watcher.yml) ·
 [Код проверки источника и Manifest](../scripts/release_handoff.py)
 
 ## Handoff — передача результата
@@ -225,7 +226,7 @@ handoff. `source` содержит идентичность кандидата, 
 
 ## Publish — от допуска до Draft PR
 
-Откройте [`publish_candidate()`](../scripts/publish_noctalia_release.py#L147) и
+Откройте [`publish_candidate()`](../scripts/publish_release.py#L147) и
 читайте сверху вниз. Workflow сначала выполняет `preflight`, чтобы
 получить точный ID для загрузки, затем `publish` ещё раз проверяет допуск.
 
@@ -271,14 +272,14 @@ handoff. `source` содержит идентичность кандидата, 
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_prepare_noctalia_release.py -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_prepare_release.py -v
 ```
 
 `discover -s tests` ищет тесты в `tests/`. `-p` оставляет один файл,
 а `-v` показывает названия сценариев. Ожидайте `OK` в каждом запуске.
 Во втором запуске удобно сопоставить план, выполненную ротацию и
 повторный запуск с `prepare_release()` и
-[проверками ротации](../tests/test_prepare_noctalia_release.py).
+[проверками ротации](../tests/test_prepare_release.py).
 
 ### Посмотреть dry-run на снимке дерева
 
@@ -294,7 +295,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_prepare_
   printf 'Temporary directory: %s\n' "$work"
   mkdir "$work/overlay"
   git archive HEAD | tar -xf - -C "$work/overlay"
-  PYTHONDONTWRITEBYTECODE=1 python3 scripts/prepare_noctalia_release.py \
+  PYTHONDONTWRITEBYTECODE=1 python3 scripts/prepare_release.py \
     --repository-root "$work/overlay" --release-tag v8.2.0 --dry-run \
     --github-output "$work/outputs" --summary "$work/summary"
   cat "$work/outputs" "$work/summary"
@@ -308,13 +309,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_prepare_
 `Planned rotation (package files unchanged)`. Отчёт и копия остаются в
 каталоге, путь к которому напечатан. Исходный checkout и пакетные файлы
 снимка не меняются. Сравните вывод с `plan_rotation()` и `summary_lines()`
-в [скрипте ротации](../scripts/prepare_noctalia_release.py).
+в [скрипте ротации](../scripts/prepare_release.py).
 
 ### Проследить конфликт публикации
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests \
-  -p test_publish_noctalia_release.py -k closed_exact_head_conflict -v
+  -p test_publish_release.py -k closed_exact_head_conflict -v
 ```
 
 `-k` выбирает тесты по части имени. Два сценария дают `OK`. Первый
@@ -322,6 +323,6 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests \
 конфликт появляется после подтверждённого создания ветки и до запроса
 Draft PR. Тесты создают временный локальный Git remote и подставляют
 ответы GitHub. Сопоставьте утверждения в
-[тестах публикации](../tests/test_publish_noctalia_release.py) с
+[тестах публикации](../tests/test_publish_release.py) с
 `check_pr_conflicts()` и `report_partial_publication()` в
-[Publish](../scripts/publish_noctalia_release.py).
+[Publish](../scripts/publish_release.py).

@@ -16,7 +16,7 @@
 - **Candidate Prepare** checks the source, archive size and hashes,
   Manifest and Gentoo metadata. It also runs unit tests. Dependency
   resolution, full builds, installation and Niri checks are separate
-  acceptance steps. [Workflow](../.github/workflows/noctalia-release-watcher.yml)
+  acceptance steps. [Workflow](../.github/workflows/release-watcher.yml)
 - **Candidate evidence** is linked from the Draft PR. Check the base SHA,
   Prepare run and attempt, the **Release readiness** JSON and individual
   step logs. `passed`, `failed`, `skipped`, `not run`, `not applicable`
@@ -42,7 +42,7 @@ The owner and GitHub can still change branches and PRs between checks.
 
 Publication requires the exact, case-sensitive context
 `vovanbl411/noctalia-overlay`, `refs/heads/main` and
-`vovanbl411/noctalia-overlay/.github/workflows/noctalia-release-watcher.yml@refs/heads/main`.
+`vovanbl411/noctalia-overlay/.github/workflows/release-watcher.yml@refs/heads/main`.
 Only `schedule` and `workflow_dispatch` are admitted, with successful
 Prepare, complete readiness, and dry-run disabled. The checkout,
 `GITHUB_SHA` and handoff base must match. Both fetch and push URLs for

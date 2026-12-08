@@ -17,8 +17,8 @@ from test_release_handoff import (
     write_watcher_result,
 )
 
-import publish_noctalia_release as PUBLISH
-from prepare_noctalia_release import prepare_release
+import publish_release as PUBLISH
+from prepare_release import prepare_release
 
 
 class PublicationTests(IsolatedGitTests):
@@ -239,6 +239,16 @@ class PublicationTests(IsolatedGitTests):
                 with self.assertRaisesRegex(HANDOFF.HandoffError, "Untrusted publication"):
                     self.publish()
                 self.assert_no_writes()
+
+    def test_trusted_ref_matches_workflow_and_rejects_old_name(self) -> None:
+        expected = "vovanbl411/noctalia-overlay/.github/workflows/release-watcher.yml@refs/heads/main"
+        self.assertEqual(PUBLISH.WORKFLOW_REF, expected)
+        workflow = (Path(__file__).parents[1] / ".github/workflows/release-watcher.yml").read_text()
+        self.assertIn(f"github.workflow_ref == '{expected}'", workflow)
+        self.env["GITHUB_WORKFLOW_REF"] = expected.replace("release-watcher.yml", "noctalia-release-watcher.yml")
+        with self.assertRaisesRegex(HANDOFF.HandoffError, "Untrusted publication"):
+            self.publish()
+        self.assert_no_writes()
 
     def test_valid_workflow_dispatch_attempt_passes_preflight(self) -> None:
         self.env["GITHUB_EVENT_NAME"] = "workflow_dispatch"

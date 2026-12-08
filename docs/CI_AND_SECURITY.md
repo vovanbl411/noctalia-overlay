@@ -16,7 +16,7 @@
 - **Prepare кандидата** проверяет исходник, размер и хеши архива, Manifest
   и метаданные Gentoo. Unit-тесты входят и в Prepare. Resolver, полная
   сборка, установка и Niri остаются отдельными действиями приёмки.
-  [Workflow](../.github/workflows/noctalia-release-watcher.yml)
+  [Workflow](../.github/workflows/release-watcher.yml)
 - **Доказательства кандидата** находятся по ссылке из Draft PR. Сверяйте
   SHA базы, run и попытку Prepare, раздел **Release readiness** с JSON и
   логи отдельных шагов. `passed`, `failed`, `skipped`, `not run`,
@@ -44,7 +44,7 @@ Gentoo не передаётся. Он получает временную ко�
 
 Publish требует точного, в том числе по регистру, контекста
 `vovanbl411/noctalia-overlay`, `refs/heads/main` и
-`vovanbl411/noctalia-overlay/.github/workflows/noctalia-release-watcher.yml@refs/heads/main`.
+`vovanbl411/noctalia-overlay/.github/workflows/release-watcher.yml@refs/heads/main`.
 Разрешены `schedule` и `workflow_dispatch` при успешном Prepare,
 полной записи готовности и выключенном dry-run. Checkout, `GITHUB_SHA`
 и база handoff должны совпасть. И fetch, и push URL `origin` должны
