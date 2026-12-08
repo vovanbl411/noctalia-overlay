@@ -71,15 +71,14 @@ class PublishTests(unittest.TestCase):
             path.write_bytes(b"verified source bytes")
             return archive_integrity(path)
 
-        def gentoo(env):
-            workspace = self.temp / "noctalia-overlay"
+        def gentoo(workspace, distdir):
             self.assertFalse((workspace / ".git").exists())
             integrity = archive_integrity(self.temp / "noctalia-distfiles/noctalia-5.7.0.tar.gz")
             fallback = (self.root / MANIFEST).read_bytes().splitlines(keepends=True)[1]
             (workspace / MANIFEST).write_bytes(fallback + dist_line("5.7.0", integrity))
 
         with patch.object(prepare, "inspect_upstream", return_value=source_evidence()), \
-             patch.object(prepare, "download_source", side_effect=download), patch.object(prepare, "validate_gentoo", side_effect=gentoo):
+             patch.object(prepare, "download_source", side_effect=download), patch.object(prepare, "validate_candidate", side_effect=gentoo):
             prepare.prepare(self.root, TAG, COMMIT, TAG_OBJECT, False, self.env)
         self.assertEqual(git(self.root, "status", "--porcelain"), b"")
         artifact = self.temp / "release-handoff"

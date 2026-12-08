@@ -7,7 +7,7 @@
 CI запускает offline unit-тесты при PR в `main` и push в `main`. Обязательный
 check сохраняет имя `Python unit tests`. Watcher и Prepare unit-тесты не
 повторяют. Prepare должен успешно проверить идентичность и архив исходников,
-ротацию, генерацию Manifest через Portage, pkgcheck и совпадение проверенного
+ротацию, генерацию Manifest через pkgdev, pkgcheck и совпадение проверенного
 кандидата. Publish подтверждает успешный Prepare и идентичность артефакта.
 Эти проверки не подтверждают resolver, сборку, установку и работу сеанса —
 они остаются отдельными проверками владельца. Dry-run проверяет идентичность
@@ -16,10 +16,11 @@ check сохраняет имя `Python unit tests`. Watcher и Prepare unit-т�
 ## Полномочия и условия публикации
 
 Discover и Prepare имеют права только на чтение репозитория. Во временной
-копии Gentoo нет Git metadata и учётных данных; проверенный distfile
-монтируется read-only. Publish имеет `actions: read`, `contents: write` и
-`pull-requests: write`. Actions закреплены полным SHA, образы Gentoo — digest,
-checkout не сохраняет credentials. Встроенный токен используется через `gh`
+копии кандидата нет Git metadata и учётных данных. Инструменты пакета работают
+непосредственно на runner без GitHub-токена в окружении и без изоляции контейнера.
+Целостность distfile повторно проверяется после их запуска. Publish имеет
+`actions: read`, `contents: write` и `pull-requests: write`. Actions закреплены
+полным SHA, checkout не сохраняет credentials. Встроенный токен используется через `gh`
 и временное окружение аутентификации Git, а не записывается в Git config.
 
 Публикация допускает точный репозиторий, `refs/heads/main`, один из двух
@@ -142,8 +143,7 @@ Artifact and log retention: about 30 days
 ```
 
 Allowlist и закрепление по SHA действуют отдельно. В workflow Actions
-закреплены на полные SHA, образы Gentoo — на SHA-256 digest. Digests
-обновляют вручную. [Dependabot](../.github/dependabot.yml) обновляет только
+закреплены на полные SHA. [Dependabot](../.github/dependabot.yml) обновляет только
 GitHub Actions, его PR проходят ревью, CI и ручное слияние. Публикация
 использует встроенный `GITHUB_TOKEN`. PAT и приватные SSH-ключи в
 репозитории отсутствуют.

@@ -1,5 +1,5 @@
 import base64
-import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -28,7 +28,6 @@ def copy_overlay(root):
         (root / name).write_text("<!-- noctalia-versions:start -->\n`gui-apps/noctalia-5.6.0`\n"
                                 "`gui-apps/noctalia-5.5.0`\n<!-- noctalia-versions:end -->\n")
     (root / "scripts").mkdir()
-    shutil.copyfile(REPO / "scripts/gentoo_container_validate.sh", root / "scripts/gentoo_container_validate.sh")
     git(root, "init", "-q")
     git(root, "add", "-A")
     git(root, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
@@ -65,7 +64,7 @@ class PrepareTests(unittest.TestCase):
 
     def test_dry_run_never_creates_workspace_or_artifact(self):
         with patch.object(prepare, "inspect_upstream", return_value=source_evidence()), \
-             patch.object(prepare, "download_source") as download, patch.object(prepare, "validate_gentoo") as gentoo:
+             patch.object(prepare, "download_source") as download, patch.object(prepare, "validate_candidate") as gentoo:
             prepare.prepare(self.root, "v5.7.0", COMMIT, TAG_OBJECT, True, self.env)
         download.assert_not_called()
         gentoo.assert_not_called()
@@ -95,13 +94,52 @@ class PrepareTests(unittest.TestCase):
             prepare.prepare(self.root, "v5.7.0", "", "", True,
                             {**self.env, "GITHUB_WORKFLOW_REF": "owner/repo/.github/workflows/release-watcher.yml@refs/heads/main"})
 
+    def test_validation_commands_and_failures(self):
+        workspace = self.temp / "candidate"
+        distdir = self.temp / "distfiles"
+        expected = [
+            ["pmaint", "sync", "--import-masters", "."],
+            ["pkgdev", "manifest", "--distdir", str(distdir), "gui-apps/noctalia"],
+            ["pkgcheck", "scan", "--exit"],
+        ]
+        with patch.object(prepare.subprocess, "run") as run:
+            prepare.validate_candidate(workspace, distdir)
+        self.assertEqual([call.args[0] for call in run.call_args_list], expected)
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["cwd"], workspace)
+            self.assertTrue(call.kwargs["check"])
+            self.assertNotIn("GH_TOKEN", call.kwargs["env"])
+            self.assertNotIn("GITHUB_TOKEN", call.kwargs["env"])
+        for index in range(len(expected)):
+            with self.subTest(command=expected[index][0]), \
+                 patch.object(prepare.subprocess, "run") as run:
+                run.side_effect = [None] * index + [subprocess.CalledProcessError(1, expected[index])]
+                with self.assertRaises(subprocess.CalledProcessError):
+                    prepare.validate_candidate(workspace, distdir)
+                self.assertEqual(run.call_count, index + 1)
+
+    def test_changed_distfile_prevents_artifact(self):
+        def download(tag, commit, path):
+            path.write_bytes(b"verified")
+            return archive_integrity(path)
+
+        def tamper(workspace, distdir):
+            (distdir / "noctalia-5.7.0.tar.gz").write_bytes(b"changed")
+
+        with patch.object(prepare, "inspect_upstream", return_value=source_evidence()), \
+             patch.object(prepare, "download_source", side_effect=download), \
+             patch.object(prepare, "validate_candidate", side_effect=tamper):
+            with self.assertRaisesRegex(OverlayPolicyError, "Distfile changed"):
+                prepare.prepare(self.root, "v5.7.0", COMMIT, TAG_OBJECT, False, self.env)
+        self.assertFalse((self.temp / "release-handoff").exists())
+
     def test_prepare_failure_creates_no_artifact(self):
         def download(tag, commit, path):
             path.write_bytes(b"source")
             return archive_integrity(path)
         with patch.object(prepare, "inspect_upstream", return_value=source_evidence()), \
              patch.object(prepare, "download_source", side_effect=download), \
-             patch.object(prepare, "validate_gentoo", side_effect=OverlayPolicyError("pkgcheck failed")):
+             patch.object(prepare, "validate_candidate", side_effect=OverlayPolicyError("pkgcheck failed")):
             with self.assertRaisesRegex(OverlayPolicyError, "pkgcheck"):
                 prepare.prepare(self.root, "v5.7.0", COMMIT, TAG_OBJECT, False, self.env)
         self.assertFalse((self.temp / "release-handoff").exists())
