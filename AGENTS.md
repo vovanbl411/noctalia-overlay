@@ -23,9 +23,8 @@
 
 - [overlay_policy.py](scripts/overlay_policy.py) reads state and verifies packaging policy.
 - [watch_release.py](scripts/watch_release.py) discovers releases with read-only `gh api`.
-- [prepare_release.py](scripts/prepare_release.py) verifies sources, rotates files and runs Gentoo validation.
+- [prepare_release.py](scripts/prepare_release.py) verifies sources, rotates files and runs pkgcore validation.
 - [release_handoff.py](scripts/release_handoff.py) handles Git, Manifest, hashes and artifact admission.
-- [gentoo_validate.py](scripts/gentoo_validate.py) runs Gentoo checks using the local container script.
 - [publish_release.py](scripts/publish_release.py) replays the verified candidate and publishes with Git and `gh`.
 
 Prefer existing `gh`, Git and Gentoo commands over custom implementations.
@@ -39,7 +38,7 @@ dependency blocks and metadata readable.
   offline from the repository root with Python 3 and Git on `PATH`. Add
   focused `test_<behavior>` methods for changed behavior.
 - For ebuild or Manifest changes, regenerate or refresh the candidate Manifest
-  from the downloaded upstream archive, run `pkgcheck scan` in Gentoo and
+  from the downloaded upstream archive, run `pkgcheck scan` and
   preview resolution with `doas emerge -pv gui-apps/noctalia`. For virtual
   changes, use `pkgcheck scan` and `emerge -pv virtual/notification-daemon`.
   That validation stops at the install plan.

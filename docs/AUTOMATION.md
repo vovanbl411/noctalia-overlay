@@ -22,8 +22,7 @@ Unit-тесты выполняются только в CI; поиск и под�
 | --- | --- |
 | [`overlay_policy.py`](../scripts/overlay_policy.py) | Два стабильных ebuild и согласованные таблицы версий README. |
 | [`watch_release.py`](../scripts/watch_release.py) | Read-only поиск через `gh api`, разрешение тега и поиск PR. |
-| [`prepare_release.py`](../scripts/prepare_release.py) | Проверка идентичности исходников, ротация, Gentoo-проверки, доказательства. |
-| [`gentoo_validate.py`](../scripts/gentoo_validate.py) / [`gentoo_container_validate.sh`](../scripts/gentoo_container_validate.sh) | Временные контейнеры Gentoo, Portage Manifest и pkgcheck. |
+| [`prepare_release.py`](../scripts/prepare_release.py) | Проверка идентичности исходников, ротация, проверки pkgcore, доказательства. |
 | [`release_handoff.py`](../scripts/release_handoff.py) | Небольшие общие функции Git, Manifest, хешей и допуска артефакта. |
 | [`publish_release.py`](../scripts/publish_release.py) | Проверка успешного Prepare, воспроизведение кандидата, публикация через Git и `gh`. |
 
@@ -43,9 +42,12 @@ Prepare копирует чистую базу через `git archive` без `
 обе таблицы README обновляются. Текущий ebuild сохраняется без изменений для
 отката. Канонический архив из `SRC_URI` скачивается по HTTPS, проверяются
 целостность gzip/tar и встроенный ID коммита. Фиксируются размер, BLAKE2B и SHA512.
-Portage генерирует Manifest с проверенным distfile; `pkgcheck scan --exit` должен
-пройти. Manifest сверяется с этими байтами и принятой записью fallback. При
-Gentoo-проверках другие файлы рабочей копии не должны меняться. Ошибка исключает
+На Ubuntu 26.04 Prepare использует pkgcore, pkgdev и pkgcheck из Python venv.
+`pmaint sync --import-masters .` синхронизирует родительские репозитории,
+`pkgdev manifest` генерирует Manifest с проверенным distfile; `pkgcheck scan --exit`
+должен пройти. Manifest сверяется с этими байтами и принятой записью fallback. При
+проверках другие файлы рабочей копии не должны меняться. После запуска инструментов
+целостность distfile проверяется повторно. Ошибка исключает
 загрузку артефакта и публикацию.
 
 ## Handoff и публикация
@@ -80,7 +82,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 
 Для отдельных тестов поиска или публикации используйте `-p test_watch_release.py`
 или `-p test_publish_release.py`. Тесты работают с настоящими временными
-Git-репозиториями; обращения к GitHub и Gentoo-контейнер подменяются.
+Git-репозиториями; обращения к GitHub и команды pkgcore подменяются.
 Для настоящего read-only поиска авторизуйте `gh` и выполните:
 
 ```bash

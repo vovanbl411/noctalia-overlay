@@ -36,7 +36,7 @@ concurrency:
 jobs:
   prepare:
     name: Prepare
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -46,16 +46,22 @@ jobs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
     env:
+      PYTHONDONTWRITEBYTECODE: '1'
       RELEASE_TAG: ${{ inputs.release_tag }}
       EXPECTED_COMMIT: ${{ inputs.commit || '' }}
       EXPECTED_TAG_OBJECT: ${{ inputs.tag_object || '' }}
-      GENTOO_PORTAGE_IMAGE: gentoo/portage@sha256:ce69e5b771bfe9404731e846b835346c34f2c82817ac3626f13af198689a1961
-      GENTOO_STAGE3_IMAGE: gentoo/stage3@sha256:d8536e52677e3efe4caf048ca588bc685bc2d24d7fdfc882de1cdc6d38c81d96
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Install pkgcore tools
+        if: ${{ !inputs.dry_run }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pkgcore-venv"
+          "$RUNNER_TEMP/pkgcore-venv/bin/python" -m pip install \
+            'pkgcore==0.12.51' 'pkgdev==0.2.19' 'pkgcheck==0.10.49'
+          echo "$RUNNER_TEMP/pkgcore-venv/bin" >> "$GITHUB_PATH"
       - name: Prepare and validate release
         id: prepare
         env:
@@ -86,7 +92,7 @@ jobs:
        github.workflow_ref == 'vovanbl411/noctalia-overlay/.github/workflows/release-update.yml@refs/heads/main') &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.prepare.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       actions: read

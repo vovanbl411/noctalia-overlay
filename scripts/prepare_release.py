@@ -18,7 +18,6 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from gentoo_validate import validate as validate_gentoo
 from overlay_policy import OverlayPolicyError, Version, overlay_state, parse_version, update_readme_versions, validate_overlay, version_text
 from release_handoff import MANIFEST, SHA, archive_integrity, candidate_hashes, canonical_version, distfile, ebuild, git, require, sha256, verify_checkout, verify_manifest
 from watch_release import UPSTREAM, gh_api, resolve_tag
@@ -201,7 +200,7 @@ def download_source(tag: str, commit: str, path: Path) -> dict:
 
 
 def workspace_snapshot(root: Path) -> dict:
-    """Check that Gentoo did not modify the tested overlay except its Manifest."""
+    """Check that validation changed no overlay file except its Manifest."""
     files = {}
     for path in root.rglob("*"):
         mode = path.lstat().st_mode
@@ -210,6 +209,14 @@ def workspace_snapshot(root: Path) -> dict:
         if stat.S_ISREG(mode) and relative != MANIFEST:
             files[str(relative)] = (sha256(path.read_bytes()), stat.S_IMODE(mode))
     return files
+
+
+def validate_candidate(workspace: Path, distdir: Path) -> None:
+    # Do not pass the GitHub token or runner credentials to package tools.
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "PYTHONDONTWRITEBYTECODE") if key in os.environ}
+    subprocess.run(["pmaint", "sync", "--import-masters", "."], cwd=workspace, env=env, check=True)
+    subprocess.run(["pkgdev", "manifest", "--distdir", str(distdir), "gui-apps/noctalia"], cwd=workspace, env=env, check=True)
+    subprocess.run(["pkgcheck", "scan", "--exit"], cwd=workspace, env=env, check=True)
 
 
 def prepare(root: Path, tag: str, commit: str, tag_object: str, dry_run: bool, env: dict) -> None:
@@ -227,7 +234,7 @@ def prepare(root: Path, tag: str, commit: str, tag_object: str, dry_run: bool, e
     if dry_run:
         with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
             print(f"Dry-run: remove {version_text(state.fallback.version)}, retain {current}, add {version}.", file=summary)
-            print("Source archive, Gentoo validation, artifact and Publish: not run.", file=summary)
+            print("Source archive, pkgcore validation, artifact and Publish: not run.", file=summary)
         return
     temp = Path(env["RUNNER_TEMP"])
     workspace = temp / "noctalia-overlay"
@@ -244,11 +251,11 @@ def prepare(root: Path, tag: str, commit: str, tag_object: str, dry_run: bool, e
     distdir.mkdir()
     path = distdir / distfile(version)
     integrity = download_source(tag, source["target_commit_sha"], path)
-    validate_gentoo({**env, "RELEASE_TAG": tag})
-    require(archive_integrity(path) == integrity, "Distfile changed during Gentoo checks.")
+    validate_candidate(workspace, distdir)
+    require(archive_integrity(path) == integrity, "Distfile changed during pkgcore checks.")
     verify_manifest((workspace / MANIFEST).read_bytes(), (root / MANIFEST).read_bytes(), version, current, integrity)
     after = candidate_hashes(workspace, version)
-    require(workspace_snapshot(workspace) == before, "Gentoo changed overlay files other than Manifest.")
+    require(workspace_snapshot(workspace) == before, "Validation changed overlay files other than Manifest.")
     require((workspace / ebuild(current)).read_bytes() == (root / ebuild(current)).read_bytes(), "Fallback ebuild changed.")
     validate_overlay(workspace)
     evidence = {"base": base, "run": env["GITHUB_RUN_ID"], "attempt": env["GITHUB_RUN_ATTEMPT"],

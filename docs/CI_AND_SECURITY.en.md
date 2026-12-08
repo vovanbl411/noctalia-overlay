@@ -6,7 +6,7 @@
 
 CI runs offline unit tests on PRs to `main` and pushes to `main`. The required
 check remains `Python unit tests`. Watcher and Prepare do not repeat unit tests.
-Prepare must pass source identity and archive validation, rotation, Portage
+Prepare must pass source identity and archive validation, rotation, pkgdev
 Manifest generation, pkgcheck and comparison with the checked candidate.
 Successful Prepare and artifact identity are verified by Publish. These checks
 do not establish dependency resolution, source build, installation or runtime
@@ -16,10 +16,11 @@ checks release identity and describes the plan; it is not a tested candidate.
 ## Permissions and publication conditions
 
 Discover and Prepare have read-only repository permissions. The temporary
-Gentoo workspace has no Git metadata or credentials; only the checked distfile
-is mounted read-only. Publish has `actions: read`, `contents: write` and
-`pull-requests: write`. Actions are pinned by commit SHA, Gentoo images by digest,
-and checkout does not persist credentials. The built-in token is used through
+candidate workspace has no Git metadata or credentials. Package tools run directly
+on the runner without the GitHub token in their environment; they do not have
+container isolation. The distfile is checked again after validation. Publish has
+`actions: read`, `contents: write` and `pull-requests: write`. Actions are pinned
+by commit SHA, and checkout does not persist credentials. The built-in token is used through
 `gh` and a temporary Git authentication environment, not written to Git config.
 
 Publication accepts the exact repository, `refs/heads/main`, either of the two
@@ -68,7 +69,7 @@ No automatic merge, overwrite or deletion is permitted.
 
 The GitHub runner's actual permissions, artifact handoff and failed-job retry
 must be validated on the deployed implementation. They are not established by
-local mocked GitHub/Gentoo tests alone. GitHub documents retained job outputs in
+local mocked GitHub/pkgcore tests alone. GitHub documents retained job outputs in
 [Re-running workflows and jobs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
 
 ## Owner acceptance
@@ -140,8 +141,7 @@ Artifact and log retention: about 30 days
 ```
 
 The allowlist and SHA pinning are separate controls. The workflow pins
-Actions to full SHAs and Gentoo images to SHA-256 digests. Image digests
-are updated manually. [Dependabot](../.github/dependabot.yml) updates
+Actions to full SHAs. [Dependabot](../.github/dependabot.yml) updates
 only GitHub Actions, with review, CI and manual merge for its PRs.
 Publication uses the built-in `GITHUB_TOKEN`. The repository keeps no
 PATs or SSH private keys.

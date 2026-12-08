@@ -22,8 +22,7 @@ Unit tests run in CI only; discovery and preparation do not repeat them.
 | --- | --- |
 | [`overlay_policy.py`](../scripts/overlay_policy.py) | Two stable ebuilds and synchronized README version tables. |
 | [`watch_release.py`](../scripts/watch_release.py) | Read-only `gh api` discovery, tag resolution and PR lookup. |
-| [`prepare_release.py`](../scripts/prepare_release.py) | Verify source identity, rotate files, run Gentoo checks, produce evidence. |
-| [`gentoo_validate.py`](../scripts/gentoo_validate.py) / [`gentoo_container_validate.sh`](../scripts/gentoo_container_validate.sh) | Disposable Gentoo containers, Portage Manifest and pkgcheck. |
+| [`prepare_release.py`](../scripts/prepare_release.py) | Verify source identity, rotate files, run pkgcore checks, produce evidence. |
 | [`release_handoff.py`](../scripts/release_handoff.py) | Small shared helpers for Git, Manifest, hashes and artifact admission. |
 | [`publish_release.py`](../scripts/publish_release.py) | Verify the successful Prepare and replay its candidate, then use Git and `gh` to publish. |
 
@@ -43,10 +42,13 @@ workspace it copies the current ebuild to the new version, removes the oldest
 stable ebuild and updates both README version tables. The current ebuild remains
 unchanged as the fallback. The canonical archive from the ebuild's `SRC_URI` is
 downloaded over HTTPS and checked for gzip/tar integrity and the embedded commit ID.
-Its size, BLAKE2B and SHA512 are recorded. Portage generates Manifest using that
-verified distfile; `pkgcheck scan --exit` must pass. Manifest is checked against
-those bytes and the original fallback entry. No other workspace file may change
-during Gentoo validation. A failure prevents artifact upload and publication.
+Its size, BLAKE2B and SHA512 are recorded. On Ubuntu 26.04, Prepare uses a
+Python venv with pkgcore, pkgdev and pkgcheck. `pmaint sync --import-masters .`
+synchronizes the parent repositories, and `pkgdev manifest` generates Manifest
+using the verified distfile; `pkgcheck scan --exit` must pass. Manifest is checked
+against those bytes and the original fallback entry. No other workspace file may
+change during validation. The distfile is checked again after the tools run. A
+failure prevents artifact upload and publication.
 
 ## Handoff and publication
 
@@ -80,7 +82,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 
 Run only the discovery or publication tests with `-p test_watch_release.py` or
 `-p test_publish_release.py`, respectively. Tests exercise real temporary Git
-repositories; GitHub requests and the Gentoo container are mocked.
+repositories; GitHub requests and the pkgcore commands are mocked.
 For a real read-only discovery, authenticate `gh` and run:
 
 ```bash
