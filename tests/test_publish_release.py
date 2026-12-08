@@ -4,7 +4,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 import prepare_release as prepare
 import publish_release as publish
 from overlay_policy import OverlayPolicyError
-from release_handoff import MANIFEST, archive_integrity, git, read_artifact, sha256
+from release_handoff import MANIFEST, archive_integrity, git, read_artifact
 from test_prepare_release import COMMIT, TAG_OBJECT, copy_overlay, source_evidence
 from test_release_handoff import dist_line
 
@@ -72,7 +71,11 @@ class PublishTests(unittest.TestCase):
             return archive_integrity(path)
 
         def gentoo(workspace, distdir):
-            self.assertFalse((workspace / ".git").exists())
+            self.assertTrue((workspace / ".git").is_dir())
+            self.assertEqual(git(workspace, "remote"), b"")
+            cache = workspace / "metadata/md5-cache/gui-apps/noctalia-5.7.0"
+            cache.parent.mkdir(parents=True)
+            cache.write_text("generated cache")
             integrity = archive_integrity(self.temp / "noctalia-distfiles/noctalia-5.7.0.tar.gz")
             fallback = (self.root / MANIFEST).read_bytes().splitlines(keepends=True)[1]
             (workspace / MANIFEST).write_bytes(fallback + dist_line("5.7.0", integrity))
@@ -81,20 +84,15 @@ class PublishTests(unittest.TestCase):
              patch.object(prepare, "download_source", side_effect=download), patch.object(prepare, "validate_candidate", side_effect=gentoo):
             prepare.prepare(self.root, TAG, COMMIT, TAG_OBJECT, False, self.env)
         self.assertEqual(git(self.root, "status", "--porcelain"), b"")
-        artifact = self.temp / "release-handoff"
-        download_dir = self.temp / "download"
-        download_dir.mkdir()
-        path = download_dir / "handoff.zip"
-        with zipfile.ZipFile(path, "w") as archive:
-            for file in artifact.iterdir():
-                archive.write(file, file.name)
-        self.env["ARTIFACT_DIGEST"] = sha256(path.read_bytes())
-        return read_artifact(download_dir, self.env["ARTIFACT_DIGEST"])
+        evidence, candidate_patch = read_artifact(self.temp / "release-handoff")
+        self.assertNotIn(b"metadata/md5-cache", candidate_patch)
+        self.assertNotIn(b"metadata/md5-cache", git(self.temp / "noctalia-overlay", "ls-tree", "-r", evidence["tree"]))
+        return evidence, candidate_patch
 
-    def stage(self, evidence, manifest):
+    def stage(self, evidence, candidate_patch):
         provenance = {key: value for key, value in source_evidence().items() if key not in {"url", "packaging_changes"}}
         with patch.object(publish, "upstream_tag", return_value=provenance):
-            return publish.stage_candidate(self.root, evidence, manifest, self.env)
+            return publish.stage_candidate(self.root, evidence, candidate_patch, self.env)
 
     def test_preflight_validates_original_attempt_not_current_attempt(self):
         env = {**self.env, "GITHUB_RUN_ATTEMPT": "2", "ARTIFACT_DIGEST": "a" * 64}
@@ -120,16 +118,57 @@ class PublishTests(unittest.TestCase):
                 publish.publication_preflight(self.root, {**self.env, **changed}, None)
             api.assert_not_called()
 
-    def test_candidate_replay_rejects_changed_hash(self):
-        evidence, manifest = self.make_artifact()
-        evidence["files"]["README.md"] = "0" * 64
-        with self.assertRaisesRegex(OverlayPolicyError, "Replayed candidate"):
-            self.stage(evidence, manifest)
+    def test_candidate_tree_or_patch_tampering_is_rejected(self):
+        evidence, candidate_patch = self.make_artifact()
+        evidence["tree"] = "0" * 40
+        with self.assertRaisesRegex(OverlayPolicyError, "Candidate tree"):
+            self.stage(evidence, candidate_patch)
+        self.assertIsNone(publish.remote_ref(self.root, REF, None))
+
+    def test_changed_patch_is_rejected_by_tree(self):
+        evidence, candidate_patch = self.make_artifact()
+        clone = self.temp / "changed-candidate"
+        subprocess.run(["git", "clone", "--no-local", "-q", str(self.root), str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "apply", "--index", "-"], input=candidate_patch, check=True)
+        with (clone / "README.md").open("a") as readme:
+            readme.write("altered candidate\n")
+        git(clone, "add", "README.md")
+        changed_patch = git(clone, "diff", "--cached", "--binary", "--full-index", "--no-renames")
+        with self.assertRaisesRegex(OverlayPolicyError, "Candidate tree"):
+            self.stage(evidence, changed_patch)
+        self.assertIsNone(publish.remote_ref(self.root, REF, None))
+
+    def test_extra_path_and_file_type_are_rejected(self):
+        evidence, candidate_patch = self.make_artifact()
+        for name, mode in (("unexpected", "100644"), ("README.md", "100755")):
+            with self.subTest(name=name):
+                clone = self.temp / ("clone-" + mode)
+                subprocess.run(["git", "clone", "--no-local", "-q", str(self.root), str(clone)], check=True)
+                subprocess.run(["git", "-C", str(clone), "apply", "--index", "-"], input=candidate_patch, check=True)
+                if name == "unexpected":
+                    (clone / name).write_text("unexpected\n")
+                    git(clone, "add", name)
+                else:
+                    git(clone, "update-index", "--chmod=+x", name)
+                bad_patch = git(clone, "diff", "--cached", "--binary", "--full-index", "--no-renames")
+                provenance = {key: value for key, value in source_evidence().items() if key not in {"url", "packaging_changes"}}
+                with patch.object(publish, "upstream_tag", return_value=provenance), self.assertRaisesRegex(OverlayPolicyError, "Unexpected staged"):
+                    target = self.temp / ("target-" + mode)
+                    subprocess.run(["git", "clone", "--no-local", "-q", str(self.root), str(target)], check=True)
+                    publish.stage_candidate(target, evidence, bad_patch, self.env)
+        self.assertIsNone(publish.remote_ref(self.root, REF, None))
+
+    def test_changed_base_rejects_candidate_before_apply(self):
+        evidence, candidate_patch = self.make_artifact()
+        evidence["base"] = "c" * 40
+        with self.assertRaisesRegex(OverlayPolicyError, "identity"):
+            self.stage(evidence, candidate_patch)
+        self.assertEqual(git(self.root, "status", "--porcelain"), b"")
         self.assertIsNone(publish.remote_ref(self.root, REF, None))
 
     def test_stale_base_and_conflict_do_not_create_branch(self):
-        evidence, manifest = self.make_artifact()
-        tag, tree = self.stage(evidence, manifest)
+        evidence, candidate_patch = self.make_artifact()
+        tag, tree = self.stage(evidence, candidate_patch)
         with patch.object(publish, "pull_requests", return_value=([], [{"title": "conflict"}])):
             with self.assertRaisesRegex(OverlayPolicyError, "conflicts"):
                 publish.publish_candidate(self.root, tag, tree, evidence, None)
@@ -138,8 +177,8 @@ class PublishTests(unittest.TestCase):
         self.assertIsNone(publish.remote_ref(self.root, REF, None))
 
     def test_prepare_publish_and_retry_after_branch_creation(self):
-        evidence, manifest = self.make_artifact()
-        tag, tree = self.stage(evidence, manifest)
+        evidence, candidate_patch = self.make_artifact()
+        tag, tree = self.stage(evidence, candidate_patch)
         real_run = subprocess.run
         prs = []
         def run(command, *args, **kwargs):
@@ -151,10 +190,10 @@ class PublishTests(unittest.TestCase):
                 publish.publish_candidate(self.root, tag, tree, evidence, None)
         head = publish.remote_ref(self.root, REF, None)
         self.assertIsNotNone(head)
-        # A fresh checkout of the same original SHA replays the same tree; no Prepare rerun.
+        # A fresh checkout of the same original SHA applies the same patch; no Prepare rerun.
         git(self.root, "checkout", "--detach", self.base)
         self.env["GITHUB_RUN_ATTEMPT"] = "2"
-        tag, new_tree = self.stage(evidence, manifest)
+        tag, new_tree = self.stage(evidence, candidate_patch)
         self.assertEqual(tree, new_tree)
         def retry(command, *args, **kwargs):
             if command[:3] == ["gh", "pr", "create"]:

@@ -8,12 +8,11 @@ import os
 import re
 import subprocess
 import sys
-import zipfile
 from pathlib import Path
 
 from overlay_policy import OverlayPolicyError, parse_version, validate_overlay, version_text
-from prepare_release import PACKAGING_FILES, prepare_release, source_url, upstream_tag
-from release_handoff import MANIFEST, SHA, DIGEST, candidate_hashes, canonical_version, ebuild, git, read_artifact, require, verify_checkout, verify_manifest
+from prepare_release import PACKAGING_FILES, source_url, upstream_tag
+from release_handoff import SHA, DIGEST, canonical_version, git, read_artifact, require, verify_candidate_index, verify_checkout
 from watch_release import gh_api
 
 REPOSITORY = "vovanbl411/noctalia-overlay"
@@ -105,8 +104,8 @@ def publication_preflight(root: Path, env: dict, git_env: dict) -> None:
             "Artifact does not belong to the successful Prepare attempt.")
 
 
-def stage_candidate(root: Path, evidence: dict, manifest: bytes, env: dict) -> tuple[str, str]:
-    require(isinstance(evidence, dict) and set(evidence) == {"base", "run", "attempt", "tag", "source", "archive", "files"},
+def stage_candidate(root: Path, evidence: dict, patch: bytes, env: dict) -> tuple[str, str]:
+    require(isinstance(evidence, dict) and set(evidence) == {"base", "tree", "run", "attempt", "tag", "source"},
             "Invalid candidate evidence.")
     require((evidence["base"], evidence["run"], evidence["attempt"]) ==
             (env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["PREPARE_ATTEMPT"]), "Candidate identity mismatch.")
@@ -126,28 +125,17 @@ def stage_candidate(root: Path, evidence: dict, manifest: bytes, env: dict) -> t
     changes = source.get("packaging_changes")
     require(isinstance(changes, dict) and set(changes) == set(PACKAGING_FILES)
             and all(value in {"unchanged", "modified"} for value in changes.values()), "Invalid packaging evidence.")
+    require(isinstance(evidence["tree"], str) and SHA.fullmatch(evidence["tree"]), "Invalid candidate tree.")
+    verify_checkout(root, env["GITHUB_SHA"])
     state = validate_overlay(root)
-    fallback, removed = version_text(state.current.version), version_text(state.fallback.version)
-    archive = evidence["archive"]
-    require(isinstance(archive, dict) and set(archive) == {"size", "blake2b", "sha512"}
-            and type(archive["size"]) is int and archive["size"] > 0, "Invalid source archive evidence.")
-    verify_manifest(manifest, (root / MANIFEST).read_bytes(), version, fallback, archive)
-    result = prepare_release(root, parse_version(version), dry_run=False)
-    require(result.outcome == "prepared", "Candidate is not a new rotation.")
-    (root / MANIFEST).write_bytes(manifest)
-    hashes = candidate_hashes(root, version)
-    require(hashes == evidence["files"], "Replayed candidate differs from the checked files.")
-    changes = {**{name: "M" for name in hashes}, str(ebuild(version)): "A", str(ebuild(removed)): "D"}
-    git(root, "add", "--", *changes)
-    entries = git(root, "diff", "--cached", "--no-renames", "--name-status", "-z").split(b"\0")
-    expected = {(status.encode(), name.encode()) for name, status in changes.items()}
-    require(entries[-1] == b"" and len(entries) == 2 * len(expected) + 1
-            and set(zip(entries[::2], entries[1::2])) == expected, "Unexpected staged candidate changes.")
-    git(root, "diff", "--cached", "--check")
-    for name in hashes:
-        require(git(root, "ls-files", "--stage", "--", name).startswith(b"100644 "), "Unexpected staged file mode.")
-        require(git(root, "show", f":{name}") == (root / name).read_bytes(), "Staged bytes differ from candidate.")
-    return tag, git(root, "write-tree").decode().strip()
+    require(parse_version(version) > state.current.version, "Candidate is not newer than the base.")
+    removed = version_text(state.fallback.version)
+    subprocess.run(["git", "-C", str(root), "apply", "--index", "--whitespace=error", "-"],
+                   input=patch, check=True, capture_output=True)
+    tree = verify_candidate_index(root, version, removed)
+    require(tree == evidence["tree"], "Candidate tree differs from Prepare.")
+    validate_overlay(root)
+    return tag, tree
 
 
 def pull_requests(branch: str, title: str) -> tuple[list, list]:
@@ -227,8 +215,8 @@ def main() -> int:
     try:
         auth = authenticated_git_environment(env["GH_TOKEN"])
         publication_preflight(args.repository_root, env, auth)
-        evidence, manifest = read_artifact(args.download, env["ARTIFACT_DIGEST"])
-        tag, tree = stage_candidate(args.repository_root, evidence, manifest, env)
+        evidence, candidate_patch = read_artifact(args.download)
+        tag, tree = stage_candidate(args.repository_root, evidence, candidate_patch, env)
         try:
             url = publish_candidate(args.repository_root, tag, tree, evidence, auth)
         except (OverlayPolicyError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
@@ -245,7 +233,7 @@ def main() -> int:
         with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
             print(f"Draft PR confirmed: {url}", file=summary)
         return 0
-    except (OverlayPolicyError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+    except (OverlayPolicyError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"Publish failed: {error}", file=sys.stderr)
         return 1
 

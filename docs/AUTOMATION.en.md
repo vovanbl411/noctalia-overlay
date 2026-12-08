@@ -23,8 +23,8 @@ Unit tests run in CI only; discovery and preparation do not repeat them.
 | [`overlay_policy.py`](../scripts/overlay_policy.py) | Two stable ebuilds and synchronized README version tables. |
 | [`watch_release.py`](../scripts/watch_release.py) | Read-only `gh api` discovery, tag resolution and PR lookup. |
 | [`prepare_release.py`](../scripts/prepare_release.py) | Verify source identity, rotate files, run pkgcore checks, produce evidence. |
-| [`release_handoff.py`](../scripts/release_handoff.py) | Small shared helpers for Git, Manifest, hashes and artifact admission. |
-| [`publish_release.py`](../scripts/publish_release.py) | Verify the successful Prepare and replay its candidate, then use Git and `gh` to publish. |
+| [`release_handoff.py`](../scripts/release_handoff.py) | Shared Git, Manifest integrity and artifact admission checks. |
+| [`publish_release.py`](../scripts/publish_release.py) | Verify the successful Prepare and apply its candidate patch, then use Git and `gh` to publish. |
 
 ## Discover and prepare
 
@@ -37,32 +37,32 @@ against the currently packaged tag. GitHub's tag verification status is recorded
 this is not an independent local OpenPGP signature verification. Lightweight tags
 and consistently reported unverified annotated tags remain permitted.
 
-Prepare uses `git archive` to copy the clean base without `.git`. In that temporary
-workspace it copies the current ebuild to the new version, removes the oldest
-stable ebuild and updates both README version tables. The current ebuild remains
+Prepare clones the clean checkout locally, removes its remote and checks out the
+exact base SHA in a temporary Git workspace without stored credentials. There it
+copies the current ebuild to the new version, removes the oldest stable ebuild and updates both README version tables. The current ebuild remains
 unchanged as the fallback. The canonical archive from the ebuild's `SRC_URI` is
 downloaded over HTTPS and checked for gzip/tar integrity and the embedded commit ID.
-Its size, BLAKE2B and SHA512 are recorded. On Ubuntu 26.04, Prepare uses a
+Its size, BLAKE2B and SHA512 are calculated. On Ubuntu 26.04, Prepare uses a
 Python venv with pkgcore, pkgdev and pkgcheck. `pmaint sync --import-masters .`
 synchronizes the parent repositories, and `pkgdev manifest` generates Manifest
 using the verified distfile; `pkgcheck scan --exit` must pass. Manifest is checked
-against those bytes and the original fallback entry. No other workspace file may
-change during validation. The distfile is checked again after the tools run. A
-failure prevents artifact upload and publication.
+against those bytes and the original fallback entry. Prepared files must not change
+during validation. Git stages and checks the permitted changes; generated `metadata/md5-cache` is excluded. The distfile is
+checked again after the tools run. A failure prevents artifact upload and
+publication.
 
 ## Handoff and publication
 
-The artifact contains exactly two files: `Manifest` and `release.json`.
-The latter records the base SHA, run and original Prepare attempt, release identity,
-source evidence and SHA256 hashes of the four changed files. There is no executable
-payload. The other files are deterministically regenerated in Publish from the
-trusted checkout, not transferred as executable or editable package content.
+The artifact contains exactly `candidate.patch` and `release.json`. The JSON
+records the base and candidate tree SHAs, run and original Prepare attempt,
+release identity and source evidence. Prepare creates the patch from the checked
+Git index.
 
-GitHub Actions passes the upload ID and SHA256 digest to Publish. Publish verifies
-that the original Prepare completed successfully and that the artifact belongs to
-that run, attempt and base. It reads the ZIP without extracting paths, verifies
-its digest and exact regular-file set, checks the upstream tag, regenerates the
-rotation, checks Manifest and compares the resulting hashes. Only the two README
+GitHub Actions verifies the artifact digest during download. Publish verifies the
+original Prepare succeeded and that the artifact belongs to its run, attempt and
+base. It checks the exact file set and upstream tag, applies the patch with
+`git apply --index`, checks the allowed paths, operations and file modes, and
+compares the resulting Git tree with Prepare's tree SHA. Only the two README
 modifications, Manifest modification, new ebuild and old ebuild removal are staged.
 
 Publish checks `origin`, current remote `main`, existing branches and PRs. It

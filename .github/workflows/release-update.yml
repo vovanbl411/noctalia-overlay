@@ -118,7 +118,6 @@ jobs:
           artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
           path: ${{ runner.temp }}/release-handoff-download
           digest-mismatch: error
-          skip-decompress: true
       - name: Validate and publish Draft PR
         env:
           GH_TOKEN: ${{ github.token }}
