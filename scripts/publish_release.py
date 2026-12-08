@@ -25,7 +25,7 @@ from release_handoff import (
     verify_checkout,
     version_path,
 )
-from watch_release import GitHubClient, WatcherError
+from github_client import GitHubClient, WatcherError
 
 
 REPOSITORY = "vovanbl411/noctalia-overlay"
