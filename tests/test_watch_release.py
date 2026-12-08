@@ -101,6 +101,8 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(watcher.main(), 0)
         self.assertEqual(json.loads(result_file.read_text())["release"]["target_commit_sha"], self.commit)
         self.assertIn("has_update=true\noutcome=dry-run\nrelease_tag=v5.2.0\n", output_file.read_text())
+        self.assertIn(f"target_commit_sha={self.commit}\n", output_file.read_text())
+        self.assertIn("tag_object_sha=\n", output_file.read_text())
         self.assertIn(self.commit, summary_file.read_text())
 
     def test_dry_run_uses_only_get_requests(self):

@@ -18,9 +18,11 @@ SHA = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
-def gh_api(endpoint: str, *fields: str) -> object:
+def gh_api(endpoint: str, *fields: str, paginate: bool = False) -> object:
     """Run a read-only GitHub API request and reject errors or invalid JSON."""
     command = ["gh", "api", "--method", "GET", endpoint]
+    if paginate:
+        command.extend(("--paginate", "--slurp"))
     for field in fields:
         command.extend(("-f", field))
     try:
@@ -30,6 +32,31 @@ def gh_api(endpoint: str, *fields: str) -> object:
         raise ValueError(f"gh API request failed for {endpoint}: {error.stderr.strip()}") from error
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
         raise ValueError(f"gh API request failed for {endpoint}: {error}") from error
+
+
+def resolve_tag(tag: str) -> dict:
+    """Resolve one canonical release tag; signature policy belongs to Prepare."""
+    ref = gh_api(f"repos/{UPSTREAM}/git/ref/tags/{tag}")
+    if not isinstance(ref, dict) or ref.get("ref") != f"refs/tags/{tag}" or not isinstance(ref.get("object"), dict):
+        raise ValueError("Upstream tag ref response is invalid.")
+    obj = ref["object"]
+    sha = obj.get("sha")
+    if not isinstance(sha, str) or SHA.fullmatch(sha) is None:
+        raise ValueError("Upstream tag SHA is invalid.")
+    tag_sha = None
+    verification = None
+    if obj.get("type") == "tag":
+        tag_sha = sha
+        annotated = gh_api(f"repos/{UPSTREAM}/git/tags/{sha}")
+        if not isinstance(annotated, dict) or annotated.get("sha") != sha or annotated.get("tag") != tag or not isinstance(annotated.get("object"), dict):
+            raise ValueError("Upstream annotated tag response is invalid.")
+        verification = annotated.get("verification")
+        obj = annotated["object"]
+        sha = obj.get("sha")
+    if obj.get("type") != "commit" or not isinstance(sha, str) or SHA.fullmatch(sha) is None:
+        raise ValueError("Upstream tag does not identify a commit.")
+
+    return {"tag_object_sha": tag_sha, "target_commit_sha": sha, "verification": verification}
 
 
 def watch(root: Path, repository: str, *, dry_run: bool) -> dict:
@@ -45,30 +72,15 @@ def watch(root: Path, repository: str, *, dry_run: bool) -> dict:
     if tag != f"v{version_text(version)}" or release.get("html_url") != f"https://github.com/{UPSTREAM}/releases/tag/{tag}":
         raise ValueError("Latest upstream release has an invalid tag or URL.")
 
-    ref = gh_api(f"repos/{UPSTREAM}/git/ref/tags/{tag}")
-    if not isinstance(ref, dict) or ref.get("ref") != f"refs/tags/{tag}" or not isinstance(ref.get("object"), dict):
-        raise ValueError("Upstream tag ref response is invalid.")
-    obj = ref["object"]
-    sha = obj.get("sha")
-    if not isinstance(sha, str) or SHA.fullmatch(sha) is None:
-        raise ValueError("Upstream tag SHA is invalid.")
-    tag_sha = None
-    if obj.get("type") == "tag":
-        tag_sha = sha
-        annotated = gh_api(f"repos/{UPSTREAM}/git/tags/{sha}")
-        if not isinstance(annotated, dict) or annotated.get("sha") != sha or annotated.get("tag") != tag or not isinstance(annotated.get("object"), dict):
-            raise ValueError("Upstream annotated tag response is invalid.")
-        obj = annotated["object"]
-        sha = obj.get("sha")
-    if obj.get("type") != "commit" or not isinstance(sha, str) or SHA.fullmatch(sha) is None:
-        raise ValueError("Upstream tag does not identify a commit.")
+    identity = resolve_tag(tag)
 
     current = validate_overlay(root).current.version
     result = {
         "outcome": "up-to-date",
         "packaged_version": version_text(current),
         "release": {"tag": tag, "version": list(version), "url": release["html_url"],
-                    "tag_object_sha": tag_sha, "target_commit_sha": sha},
+                    "tag_object_sha": identity["tag_object_sha"],
+                    "target_commit_sha": identity["target_commit_sha"]},
     }
     if version <= current:
         return result
@@ -112,7 +124,8 @@ def main() -> int:
         outcome, release = result["outcome"], result["release"]
         if args.github_output:
             with args.github_output.open("a", encoding="utf-8") as output:
-                output.write(f"has_update={str(outcome in {'release-available', 'dry-run'}).lower()}\noutcome={outcome}\nrelease_tag={release['tag']}\n")
+                output.write(f"has_update={str(outcome in {'release-available', 'dry-run'}).lower()}\noutcome={outcome}\nrelease_tag={release['tag']}\n"
+                             f"target_commit_sha={release['target_commit_sha']}\ntag_object_sha={release['tag_object_sha'] or ''}\n")
         if args.summary:
             with args.summary.open("a", encoding="utf-8") as summary:
                 summary.write(f"## Noctalia release watcher\n\n- Packaged version: `{result['packaged_version']}`\n- Latest release: [`{release['tag']}`]({release['url']})\n- Target commit: `{release['target_commit_sha']}`\n- Result: `{outcome}`\n")

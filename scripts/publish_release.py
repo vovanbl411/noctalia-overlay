@@ -1,54 +1,26 @@
 #!/usr/bin/env python3
-"""Publish a verified Noctalia candidate as a Draft PR."""
-
+"""Publish the verified rotation using Git and GitHub CLI."""
 from __future__ import annotations
 
 import argparse
 import base64
 import os
 import re
+import subprocess
 import sys
-from collections.abc import Mapping
+import zipfile
 from pathlib import Path
 
-from overlay_policy import OverlayPolicyError, version_text
-from release_handoff import (
-    MANIFEST_PATH,
-    HandoffError,
-    ReleaseHandoff,
-    append_summary,
-    git,
-    load_prepare_readiness,
-    parse_commit,
-    unpack_verified_artifact,
-    validate_and_apply_candidate,
-    verify_checkout,
-    version_path,
-)
-from github_client import GitHubClient, WatcherError
-
+from overlay_policy import OverlayPolicyError, parse_version, validate_overlay, version_text
+from prepare_release import PACKAGING_FILES, prepare_release, source_url, upstream_tag
+from release_handoff import MANIFEST, SHA, DIGEST, candidate_hashes, canonical_version, ebuild, git, read_artifact, require, verify_checkout, verify_manifest
+from watch_release import gh_api
 
 REPOSITORY = "vovanbl411/noctalia-overlay"
 REMOTE_URL = f"https://github.com/{REPOSITORY}.git"
 MAIN_REF = "refs/heads/main"
-WORKFLOW_REF = f"{REPOSITORY}/.github/workflows/release-watcher.yml@{MAIN_REF}"
-
-
-def publication_preflight(root: Path, env: Mapping[str, str]) -> dict:
-    expected = {
-        "GITHUB_REPOSITORY": REPOSITORY,
-        "GITHUB_REF": MAIN_REF,
-        "GITHUB_WORKFLOW_REF": WORKFLOW_REF,
-        "DRY_RUN": "false",
-        "PREPARE_RESULT": "success",
-    }
-    if any(env.get(key) != value for key, value in expected.items()) or env.get("GITHUB_EVENT_NAME") not in {
-        "schedule", "workflow_dispatch",
-    }:
-        raise HandoffError("Untrusted publication context or Prepare did not succeed.")
-    ready = load_prepare_readiness(env)
-    verify_checkout(root, ready["base"])
-    return ready
+WORKFLOW_REFS = {f"{REPOSITORY}/.github/workflows/{name}@{MAIN_REF}"
+                 for name in ("release-watcher.yml", "release-update.yml")}
 
 
 def verify_origin(root: Path, remote_url: str, git_env: dict[str, str] | None) -> None:
@@ -63,39 +35,11 @@ def verify_origin(root: Path, remote_url: str, git_env: dict[str, str] | None) -
     push = [line.removeprefix("remote.origin.pushurl ") for line in configured
             if line.startswith("remote.origin.pushurl ")]
     if len(fetch) != 1 or fetch[0] not in allowed or len(push) > 1 or any(url not in allowed for url in push):
-        raise HandoffError("Origin is not the intended release publication remote.")
+        raise OverlayPolicyError("Origin is not the intended release publication remote.")
     for args in (("get-url", "--all", "origin"), ("get-url", "--push", "--all", "origin")):
         urls = git(root, "remote", *args, env=git_env).decode("utf-8").splitlines()
         if len(urls) != 1 or urls[0] not in allowed:
-            raise HandoffError("Origin is not the intended release publication remote.")
-
-
-def stage_candidate(root: Path, artifact: Path, handoff: ReleaseHandoff) -> bytes:
-    candidate_path = version_path(handoff.candidate)
-    changes = {
-        "README.md": "M",
-        "README.en.md": "M",
-        MANIFEST_PATH: "M",
-        candidate_path: "A",
-        version_path(handoff.removed): "D",
-    }
-    git(root, "add", "--", *changes)
-    staged = git(root, "diff", "--cached", "--no-renames", "--name-status", "-z")
-    entries = staged.split(b"\0")
-    expected = {(status.encode(), path.encode()) for path, status in changes.items()}
-    if entries[-1] != b"" or len(entries) != 2 * len(expected) + 1 or set(
-        zip(entries[::2], entries[1::2])
-    ) != expected:
-        raise HandoffError("Staged paths or operations differ from the intended rotation.")
-    git(root, "diff", "--cached", "--check")
-    for path, status in changes.items():
-        if status == "D":
-            continue
-        if git(root, "show", f":{path}") != (artifact / path).read_bytes():
-            raise HandoffError(f"Staged bytes differ from verified handoff for {path}.")
-        if not git(root, "ls-files", "--stage", "--", path).startswith(b"100644 "):
-            raise HandoffError(f"Unexpected staged mode for {path}.")
-    return git(root, "write-tree")
+            raise OverlayPolicyError("Origin is not the intended release publication remote.")
 
 
 def remote_ref(root: Path, ref: str, git_env: dict[str, str] | None) -> str | None:
@@ -104,117 +48,13 @@ def remote_ref(root: Path, ref: str, git_env: dict[str, str] | None) -> str | No
         return None
     match = re.fullmatch(rb"([0-9a-f]{40})\t" + re.escape(ref.encode()) + rb"\n", result)
     if not match:
-        raise HandoffError(f"Remote returned inconclusive state for {ref}.")
+        raise OverlayPolicyError(f"Remote returned inconclusive state for {ref}.")
     return match[1].decode("ascii")
 
 
 def verify_remote_base(root: Path, base: str, git_env: dict[str, str] | None) -> None:
     if remote_ref(root, MAIN_REF, git_env) != base:
-        raise HandoffError("Remote main differs from the validated handoff base.")
-
-
-def check_pr_conflicts(client: GitHubClient, handoff: ReleaseHandoff) -> None:
-    if client.has_open_pull_request_matching_title(handoff.pull_request_title):
-        raise HandoffError("An open release PR conflicts with this candidate.")
-    if client.pull_requests_for_head(handoff.branch, state="all"):
-        raise HandoffError("An open or prior closed PR for this exact candidate branch requires owner review.")
-
-
-def create_remote_branch(root: Path, ref: str, git_env: dict[str, str] | None) -> None:
-    output = git(
-        root, "push", "--porcelain", f"--force-with-lease={ref}:", "origin", f"HEAD:{ref}",
-        env=git_env,
-    )
-    statuses = [line for line in output.splitlines() if b"\t" in line]
-    if statuses != [f"*\tHEAD:{ref}\t[new branch]".encode()]:
-        raise HandoffError("Push did not confirm creation of a new candidate ref.")
-
-
-def report_partial_publication(
-    root: Path, ref: str, client: GitHubClient, handoff: ReleaseHandoff,
-    commit: str, git_env: dict[str, str] | None, summary: Path, *, attempted_pr: bool,
-) -> None:
-    try:
-        head = remote_ref(root, ref, git_env)
-        branch_state = f"{ref} at {head}" if head else "confirmed absent at read-back"
-    except (HandoffError, OSError):
-        branch_state = "UNKNOWN"
-    try:
-        prs = client.pull_requests_for_head(handoff.branch)
-        if prs:
-            pr_state = "; ".join(
-                f"confirmed {pr['state']} {pr['html_url']}"
-                + (" (matches candidate commit)" if pr["head"]["sha"] == commit else " (different head commit)")
-                for pr in prs
-            )
-        elif attempted_pr:
-            pr_state = "UNKNOWN after the failed submission (none observed at read-back)"
-        else:
-            pr_state = "none observed at read-back"
-    except WatcherError:
-        pr_state = "UNKNOWN"
-    append_summary(summary, f"- Remote branch at read-back: {branch_state}")
-    append_summary(summary, f"- Exact-head PR state: {pr_state}")
-    append_summary(
-        summary,
-        "- Owner recovery: verify branch ownership, the candidate commit, current base, and "
-        "PR history before recovering the Draft PR manually. Resolve any closed-PR conflict separately. "
-        "If abandoning the candidate, remove only a confirmed orphan you own.",
-    )
-
-
-def publish_candidate(
-    root: Path, download: Path, destination: Path, summary: Path,
-    env: Mapping[str, str], client: GitHubClient, *,
-    remote_url: str = REMOTE_URL, git_env: dict[str, str] | None = None,
-) -> None:
-    ready = publication_preflight(root, env)
-    verify_origin(root, remote_url, git_env)
-    handoff = unpack_verified_artifact(download, destination, ready)
-    validate_and_apply_candidate(root, destination, handoff, ready)
-    tree = stage_candidate(root, destination, handoff)
-    git(
-        root, "-c", "user.name=github-actions[bot]", "-c",
-        "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-        "commit", "-m", f"update: Noctalia {handoff.release_tag}",
-    )
-    commit = parse_commit(git(root, "rev-parse", "HEAD").decode().strip(), "published commit")
-    if git(root, "rev-parse", "HEAD^{tree}", "HEAD^") != tree + (handoff.base_commit + "\n").encode():
-        raise HandoffError("Local commit does not match the verified tree and base.")
-
-    # validate_handoff constructed this ref from the parsed, stable candidate version.
-    ref = f"refs/heads/{handoff.branch}"
-    check_pr_conflicts(client, handoff)
-    if remote_ref(root, ref, git_env) is not None:
-        raise HandoffError("Candidate branch already exists. Owner review is required.")
-    verify_remote_base(root, handoff.base_commit, git_env)
-    branch_created = False
-    attempted_pr = False
-    try:
-        create_remote_branch(root, ref, git_env)
-        branch_created = True
-        append_summary(summary, f"- Last confirmed write: created branch `{ref}` at `{commit}`.")
-        check_pr_conflicts(client, handoff)
-        verify_remote_base(root, handoff.base_commit, git_env)
-        if remote_ref(root, ref, git_env) != commit:
-            raise HandoffError("Remote candidate head changed before Draft PR creation.")
-        attempted_pr = True
-        url = client.create_draft(
-            handoff.pull_request_title, handoff.branch,
-            draft_pull_request_body(handoff, ready), commit, handoff.base_commit,
-        )
-    except (HandoffError, WatcherError, OSError) as error:
-        if not branch_created:
-            detail = f" {error}" if isinstance(error, HandoffError) else ""
-            append_summary(summary, f"- Candidate branch push failed or was inconclusive.{detail}")
-            append_summary(summary, "- Branch creation by this run: unconfirmed.")
-        if not attempted_pr:
-            append_summary(summary, "- Draft PR request: not run.")
-        report_partial_publication(
-            root, ref, client, handoff, commit, git_env, summary, attempted_pr=attempted_pr
-        )
-        raise
-    append_summary(summary, f"- Draft PR confirmed: {url}")
+        raise OverlayPolicyError("Remote main differs from the validated handoff base.")
 
 
 def authenticated_git_environment(token: str) -> dict[str, str]:
@@ -229,104 +69,184 @@ def authenticated_git_environment(token: str) -> dict[str, str]:
     }
 
 
-def draft_pull_request_body(handoff: ReleaseHandoff, readiness: dict) -> str:
-    """Render the release evidence and manual-review checklist."""
-    source = readiness["source"]
-    run_url = f"https://github.com/{REPOSITORY}/actions/runs/{readiness['run']}"
-    return "\n".join(
-        (
-            f"# Noctalia release: [{handoff.release_tag}]({handoff.release_url})",
-            "",
-            "## Overlay rotation",
-            "",
-            f"- Removed: `{version_text(handoff.removed)}`",
-            f"- Fallback: `{version_text(handoff.fallback)}`",
-            f"- Candidate: `{version_text(handoff.candidate)}`",
-            "",
-            "## Automated checks",
-            "",
-            "- Stable release format",
-            "- Manifest generated",
-            "- Exactly two stable ebuilds",
-            "- Python unit tests",
-            "- Stable release and exact commit VERSION verified",
-            "- `pkgcheck scan`",
-            "",
-            f"- Workflow run: [{readiness['run']}]({run_url})",
-            f"- Prepare attempt: `{readiness['attempt']}`",
-            f"- Validated base SHA: `{readiness['base']}`",
-            f"- Canonical source archive: {source['url']}",
-            f"- Archive size: {source['archive']['size']} bytes",
-            f"- BLAKE2B: `{source['archive']['blake2b']}`",
-            f"- SHA512: `{source['archive']['sha512']}`",
-            "- Archive commit ID, gzip/tar integrity and both Manifest entries: passed",
-            "- Full source build and runtime checks: not run",
-            "",
-            "## Upstream provenance",
-            "",
-            f"- Tag type: {handoff.provenance.tag_type}",
-            f"- Target commit: `{handoff.provenance.target_commit_sha}`",
-            "- GitHub tag signature verification: "
-            f"{'verified' if handoff.provenance.signature_verified else 'not applicable' if handoff.provenance.tag_type == 'lightweight' else 'not verified'}",
-            f"- Verification reason: `{handoff.provenance.verification_reason}`",
-            *(
-                (f"- Tag object: `{handoff.provenance.tag_object_sha}`",)
-                if handoff.provenance.tag_object_sha is not None
-                else ()
-            ),
-            *(
-                (f"- Verified at: `{handoff.provenance.verified_at}`",)
-                if handoff.provenance.verified_at is not None
-                else ()
-            ),
-            "",
-            "## Upstream packaging changes",
-            "",
-            f"- **PACKAGING.md:** {handoff.packaging_changes['packaging_md']}",
-            f"- `meson.build`: {handoff.packaging_changes['meson_build']}",
-            f"- `meson_options.txt`: {handoff.packaging_changes['meson_options']}",
-            "",
-            "## Manual verification",
-            "",
-            "- [ ] Review upstream release notes.",
-            "- [ ] Review upstream provenance/signing identity if anything looks unusual.",
-            "- [ ] Review `PACKAGING.md` changes and dependency changes.",
-            "- [ ] Run `emerge -pv gui-apps/noctalia`.",
-            "- [ ] Install the candidate Noctalia version.",
-            "- [ ] Test a normal Niri session, including the panel and notifications.",
-            "- [ ] Test network integration, audio, and the lock screen.",
-        )
-    )
+def positive_id(value: str) -> bool:
+    return re.fullmatch(r"[1-9][0-9]*", value) is not None
+
+
+def publication_preflight(root: Path, env: dict, git_env: dict) -> None:
+    require(env.get("GITHUB_REPOSITORY") == REPOSITORY and env.get("GITHUB_REF") == MAIN_REF
+            and env.get("GITHUB_WORKFLOW_REF") in WORKFLOW_REFS
+            and env.get("GITHUB_EVENT_NAME") in {"schedule", "workflow_dispatch"}
+            and env.get("DRY_RUN") == "false" and env.get("PREPARE_RESULT") == "success",
+            "Untrusted publication context or unsuccessful Prepare.")
+    verify_checkout(root, env["GITHUB_SHA"])
+    verify_origin(root, REMOTE_URL, git_env)
+    verify_remote_base(root, env["GITHUB_SHA"], git_env)
+    run, attempt, current = (env[key] for key in ("GITHUB_RUN_ID", "PREPARE_ATTEMPT", "GITHUB_RUN_ATTEMPT"))
+    artifact_id, digest = env["ARTIFACT_ID"], env["ARTIFACT_DIGEST"]
+    require(all(positive_id(value) for value in (run, attempt, current, artifact_id))
+            and int(attempt) <= int(current) and DIGEST.fullmatch(digest) is not None,
+            "Invalid Prepare attempt or artifact identity.")
+    # The original successful Prepare may belong to an earlier attempt of this run.
+    result = gh_api(f"repos/{REPOSITORY}/actions/runs/{run}/attempts/{attempt}/jobs", "per_page=100")
+    require(isinstance(result, dict) and isinstance(result.get("jobs"), list)
+            and result.get("total_count") == len(result["jobs"]), "Incomplete Prepare job listing.")
+    jobs = [job for job in result["jobs"] if job.get("name") in {"Prepare", "Update / Prepare"}]
+    require(len(jobs) == 1 and jobs[0].get("conclusion") == "success"
+            and jobs[0].get("head_sha") == env["GITHUB_SHA"]
+            and str(jobs[0].get("run_id")) == run and str(jobs[0].get("run_attempt")) == attempt, "Original Prepare is not confirmed successful.")
+    artifact = gh_api(f"repos/{REPOSITORY}/actions/artifacts/{artifact_id}")
+    origin = artifact.get("workflow_run") if isinstance(artifact, dict) else None
+    require(isinstance(origin, dict) and str(origin.get("id")) == run
+            and origin.get("head_sha") == env["GITHUB_SHA"] and origin.get("head_branch") == "main"
+            and str(artifact.get("id")) == artifact_id
+            and artifact.get("name") == f"release-handoff-{run}-{attempt}"
+            and artifact.get("expired") is False and artifact.get("digest") == f"sha256:{digest}",
+            "Artifact does not belong to the successful Prepare attempt.")
+
+
+def stage_candidate(root: Path, evidence: dict, manifest: bytes, env: dict) -> tuple[str, str]:
+    require(isinstance(evidence, dict) and set(evidence) == {"base", "run", "attempt", "tag", "source", "archive", "files"},
+            "Invalid candidate evidence.")
+    require((evidence["base"], evidence["run"], evidence["attempt"]) ==
+            (env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["PREPARE_ATTEMPT"]), "Candidate identity mismatch.")
+    tag = evidence["tag"]
+    version = canonical_version(tag)
+    require(tag == env["RELEASE_TAG"], "Unexpected release tag.")
+    source = evidence["source"]
+    require(isinstance(source, dict) and source.get("tag") == tag
+            and isinstance(source.get("target_commit_sha"), str) and SHA.fullmatch(source["target_commit_sha"])
+            and (source.get("tag_object_sha") is None or
+                 isinstance(source["tag_object_sha"], str) and SHA.fullmatch(source["tag_object_sha"])),
+            "Invalid source identity.")
+    # A tag is mutable: verify it again before any remote write, not just during Prepare.
+    observed = upstream_tag(tag, source["target_commit_sha"], source["tag_object_sha"] or "")
+    require(all(source.get(key) == value for key, value in observed.items())
+            and source.get("url") == source_url(tag), "Source evidence changed after Prepare.")
+    changes = source.get("packaging_changes")
+    require(isinstance(changes, dict) and set(changes) == set(PACKAGING_FILES)
+            and all(value in {"unchanged", "modified"} for value in changes.values()), "Invalid packaging evidence.")
+    state = validate_overlay(root)
+    fallback, removed = version_text(state.current.version), version_text(state.fallback.version)
+    archive = evidence["archive"]
+    require(isinstance(archive, dict) and set(archive) == {"size", "blake2b", "sha512"}
+            and type(archive["size"]) is int and archive["size"] > 0, "Invalid source archive evidence.")
+    verify_manifest(manifest, (root / MANIFEST).read_bytes(), version, fallback, archive)
+    result = prepare_release(root, parse_version(version), dry_run=False)
+    require(result.outcome == "prepared", "Candidate is not a new rotation.")
+    (root / MANIFEST).write_bytes(manifest)
+    hashes = candidate_hashes(root, version)
+    require(hashes == evidence["files"], "Replayed candidate differs from the checked files.")
+    changes = {**{name: "M" for name in hashes}, str(ebuild(version)): "A", str(ebuild(removed)): "D"}
+    git(root, "add", "--", *changes)
+    entries = git(root, "diff", "--cached", "--no-renames", "--name-status", "-z").split(b"\0")
+    expected = {(status.encode(), name.encode()) for name, status in changes.items()}
+    require(entries[-1] == b"" and len(entries) == 2 * len(expected) + 1
+            and set(zip(entries[::2], entries[1::2])) == expected, "Unexpected staged candidate changes.")
+    git(root, "diff", "--cached", "--check")
+    for name in hashes:
+        require(git(root, "ls-files", "--stage", "--", name).startswith(b"100644 "), "Unexpected staged file mode.")
+        require(git(root, "show", f":{name}") == (root / name).read_bytes(), "Staged bytes differ from candidate.")
+    return tag, git(root, "write-tree").decode().strip()
+
+
+def pull_requests(branch: str, title: str) -> tuple[list, list]:
+    # gh paginates the real REST collection; no search-index lag or custom HTTP client.
+    def list_pulls(*fields: str) -> list:
+        pages = gh_api(f"repos/{REPOSITORY}/pulls", "per_page=100", *fields, paginate=True)
+        require(isinstance(pages, list) and all(isinstance(page, list) for page in pages), "Incomplete PR listing.")
+        return [pull for page in pages for pull in page]
+    exact = list_pulls("state=all", f"head={REPOSITORY.split('/')[0]}:{branch}")
+    conflicts = [pull for pull in list_pulls("state=open") if pull["title"] == title and pull["head"]["ref"] != branch]
+    require(all(pull["head"]["ref"] == branch and pull["head"]["repo"] is not None
+                and pull["head"]["repo"]["full_name"] == REPOSITORY for pull in exact), "Inconclusive exact-head PR lookup.")
+    return exact, conflicts
+
+
+def matches_pr(pull: dict, commit: str, base: str) -> bool:
+    return (pull.get("state") == "open" and pull.get("draft") is True
+            and pull["head"]["sha"] == commit and pull["base"]["ref"] == "main"
+            and pull["base"]["sha"] == base and pull["base"]["repo"]["full_name"] == REPOSITORY)
+
+
+def publish_candidate(root: Path, tag: str, tree: str, evidence: dict, git_env: dict) -> str:
+    base = evidence["base"]
+    branch, title = f"automation/noctalia-{tag}", f"[release-bump] Noctalia {tag}"
+    ref = f"refs/heads/{branch}"
+    verify_remote_base(root, base, git_env)
+    exact, conflicts = pull_requests(branch, title)
+    require(not conflicts, "Another open PR conflicts with this release.")
+    head = remote_ref(root, ref, git_env)
+    if head is not None:
+        # Never overwrite an existing branch. Only reuse the exact verified tree on the exact base.
+        git(root, "fetch", "--no-tags", "--no-recurse-submodules", "origin", ref, env=git_env)
+        actual = git(root, "rev-parse", "FETCH_HEAD", "FETCH_HEAD^{tree}").decode().splitlines()
+        parents = git(root, "rev-list", "--parents", "-n", "1", "FETCH_HEAD").decode().split()
+        require(actual == [head, tree] and parents == [head, base], "Existing branch differs from verified candidate; owner review required.")
+        commit = head
+        print(f"Reusing verified {ref} at {commit}", flush=True)
+        if exact:
+            require(len(exact) == 1 and matches_pr(exact[0], commit, base), "Existing or closed PR requires owner review.")
+            return exact[0]["html_url"]
+    else:
+        require(not exact, "Prior PR for candidate branch requires owner review.")
+        git(root, "-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+            "commit", "-m", f"update: Noctalia {tag}")
+        commit = git(root, "rev-parse", "HEAD").decode().strip()
+        require(git(root, "rev-parse", "HEAD^{tree}", "HEAD^").decode().splitlines() == [tree, base], "Local commit differs from candidate.")
+        verify_remote_base(root, base, git_env)
+        require(not any(pull_requests(branch, title)), "PR state changed before push.")
+        output = git(root, "push", "--porcelain", f"--force-with-lease={ref}:", "origin", f"HEAD:{ref}", env=git_env)
+        require([line for line in output.splitlines() if b"\t" in line] == [f"*\tHEAD:{ref}\t[new branch]".encode()],
+                "Push did not confirm creation of a new branch.")
+        print(f"Created {ref} at {commit}", flush=True)
+    verify_remote_base(root, base, git_env)
+    require(remote_ref(root, ref, git_env) == commit, "Candidate branch changed before PR creation.")
+    require(not any(pull_requests(branch, title)), "PR state changed before creation.")
+    source = evidence["source"]
+    changes = "\n".join(f"- {name}: {status}" for name, status in source["packaging_changes"].items())
+    body = (f"Upstream: https://github.com/noctalia-dev/noctalia/releases/tag/{tag}\n"
+            f"Archive: {source['url']}\nCommit: `{source['target_commit_sha']}`; signature: {source['verification_reason']}\n"
+            f"Base: `{base}`\nPrepare: https://github.com/{REPOSITORY}/actions/runs/{evidence['run']}/attempts/{evidence['attempt']}\n\n"
+            f"Source, Manifest, rotation and pkgcheck: passed. Unit tests: separate CI.\n\n"
+            f"Packaging changes:\n{changes}\n\n"
+            "Owner: review upstream and CI on the PR, run emerge -pv gui-apps/noctalia, install and test Niri before merging.")
+    subprocess.run(["gh", "pr", "create", "--repo", REPOSITORY, "--head", branch, "--base", "main",
+                    "--title", title, "--body", body, "--draft"], check=True, capture_output=True, text=True, timeout=60)
+    exact, conflicts = pull_requests(branch, title)
+    require(not conflicts and len(exact) == 1 and matches_pr(exact[0], commit, base), "Draft PR could not be confirmed; inspect remote state.")
+    return exact[0]["html_url"]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    preflight_parser = subparsers.add_parser("preflight")
-    preflight_parser.add_argument("--repository-root", type=Path, required=True)
-
-    publish_parser = subparsers.add_parser("publish")
-    publish_parser.add_argument("--repository-root", type=Path, required=True)
-    publish_parser.add_argument("--download", type=Path, required=True)
-    publish_parser.add_argument("--handoff-root", type=Path, required=True)
-
+    parser.add_argument("--repository-root", type=Path, default=Path.cwd())
+    parser.add_argument("--download", type=Path, required=True)
     args = parser.parse_args()
+    env = dict(os.environ)
     try:
-        if args.command == "preflight":
-            ready = publication_preflight(args.repository_root, os.environ)
-            with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-                print(f"artifact_id={ready['artifact']}", file=output)
-        elif args.command == "publish":
-            token = os.environ["GH_TOKEN"]
-            publish_candidate(
-                args.repository_root, args.download, args.handoff_root,
-                Path(os.environ["GITHUB_STEP_SUMMARY"]), os.environ,
-                GitHubClient(token, REPOSITORY), git_env=authenticated_git_environment(token),
-            )
+        auth = authenticated_git_environment(env["GH_TOKEN"])
+        publication_preflight(args.repository_root, env, auth)
+        evidence, manifest = read_artifact(args.download, env["ARTIFACT_DIGEST"])
+        tag, tree = stage_candidate(args.repository_root, evidence, manifest, env)
+        try:
+            url = publish_candidate(args.repository_root, tag, tree, evidence, auth)
+        except (OverlayPolicyError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            # After an inconclusive write, observe rather than guess or delete anything.
+            branch = f"automation/noctalia-{tag}"
+            try:
+                print(f"Remote branch: {remote_ref(args.repository_root, 'refs/heads/' + branch, auth) or 'absent'}")
+                exact, conflicts = pull_requests(branch, f"[release-bump] Noctalia {tag}")
+                print(f"PRs: {[pull['html_url'] for pull in exact + conflicts] or 'none'}")
+            except (OverlayPolicyError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                print("Remote state unknown; inspect branch and PRs before retrying.")
+            raise
+        print(f"Draft PR confirmed: {url}")
+        with Path(env["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+            print(f"Draft PR confirmed: {url}", file=summary)
         return 0
-    except (OverlayPolicyError, WatcherError, OSError, UnicodeError) as error:
-        print(f"Release publication error: {error}", file=sys.stderr)
+    except (OverlayPolicyError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+        print(f"Publish failed: {error}", file=sys.stderr)
         return 1
 
 
