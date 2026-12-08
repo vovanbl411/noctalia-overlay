@@ -51,6 +51,25 @@ def publication_preflight(root: Path, env: Mapping[str, str]) -> dict:
     return ready
 
 
+def verify_origin(root: Path, remote_url: str, git_env: dict[str, str] | None) -> None:
+    allowed = {remote_url}
+    if remote_url == REMOTE_URL:
+        allowed.add(REMOTE_URL.removesuffix(".git"))
+    configured = git(
+        root, "config", "--get-regexp", r"^remote\.origin\.(url|pushurl)$", env=git_env
+    ).decode("utf-8").splitlines()
+    fetch = [line.removeprefix("remote.origin.url ") for line in configured
+             if line.startswith("remote.origin.url ")]
+    push = [line.removeprefix("remote.origin.pushurl ") for line in configured
+            if line.startswith("remote.origin.pushurl ")]
+    if len(fetch) != 1 or fetch[0] not in allowed or len(push) > 1 or any(url not in allowed for url in push):
+        raise HandoffError("Origin is not the intended release publication remote.")
+    for args in (("get-url", "--all", "origin"), ("get-url", "--push", "--all", "origin")):
+        urls = git(root, "remote", *args, env=git_env).decode("utf-8").splitlines()
+        if len(urls) != 1 or urls[0] not in allowed:
+            raise HandoffError("Origin is not the intended release publication remote.")
+
+
 def stage_candidate(root: Path, artifact: Path, handoff: ReleaseHandoff) -> bytes:
     candidate_path = version_path(handoff.candidate)
     changes = {
@@ -150,9 +169,7 @@ def publish_candidate(
     remote_url: str = REMOTE_URL, git_env: dict[str, str] | None = None,
 ) -> None:
     ready = publication_preflight(root, env)
-    for args in (("get-url", "--all", "origin"), ("get-url", "--push", "--all", "origin")):
-        if git(root, "remote", *args, env=git_env) != (remote_url + "\n").encode():
-            raise HandoffError("Origin is not the intended release publication remote.")
+    verify_origin(root, remote_url, git_env)
     handoff = unpack_verified_artifact(download, destination, ready)
     validate_and_apply_candidate(root, destination, handoff, ready)
     tree = stage_candidate(root, destination, handoff)

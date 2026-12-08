@@ -25,6 +25,35 @@ class PublicationTests(IsolatedGitTests):
     branch = "automation/noctalia-v5.2.0"
     candidate_ref = f"refs/heads/{branch}"
 
+    def test_checkout_origin_without_git_suffix_and_equivalent_git_url(self) -> None:
+        for url in (PUBLISH.REMOTE_URL, PUBLISH.REMOTE_URL.removesuffix(".git")):
+            with self.subTest(url=url):
+                HANDOFF.git(self.checkout, "remote", "set-url", "origin", url)
+                PUBLISH.verify_origin(self.checkout, PUBLISH.REMOTE_URL, None)
+
+    def test_origin_rejects_rewrites_multiple_destinations_and_wrong_urls(self) -> None:
+        correct = PUBLISH.REMOTE_URL.removesuffix(".git")
+        for url in ("https://github.com/other/repo", "https://user@github.com/vovanbl411/noctalia-overlay"):
+            with self.subTest(url=url):
+                HANDOFF.git(self.checkout, "remote", "set-url", "origin", url)
+                with self.assertRaises(HANDOFF.HandoffError):
+                    PUBLISH.verify_origin(self.checkout, PUBLISH.REMOTE_URL, None)
+        HANDOFF.git(self.checkout, "remote", "set-url", "origin", correct)
+        HANDOFF.git(self.checkout, "config", "url.https://evil.invalid/.insteadOf", correct)
+        with self.assertRaises(HANDOFF.HandoffError):
+            PUBLISH.verify_origin(self.checkout, PUBLISH.REMOTE_URL, None)
+        HANDOFF.git(self.checkout, "config", "--unset", "url.https://evil.invalid/.insteadOf")
+        HANDOFF.git(self.checkout, "remote", "set-url", "origin", "https://evil.invalid/repo")
+        HANDOFF.git(self.checkout, "config", f"url.{correct}.insteadOf", "https://evil.invalid/repo")
+        with self.assertRaises(HANDOFF.HandoffError):
+            PUBLISH.verify_origin(self.checkout, PUBLISH.REMOTE_URL, None)
+        HANDOFF.git(self.checkout, "config", "--unset", f"url.{correct}.insteadOf")
+        HANDOFF.git(self.checkout, "remote", "set-url", "origin", correct)
+        HANDOFF.git(self.checkout, "remote", "set-url", "--add", "--push", "origin", correct)
+        HANDOFF.git(self.checkout, "remote", "set-url", "--add", "--push", "origin", PUBLISH.REMOTE_URL)
+        with self.assertRaises(HANDOFF.HandoffError):
+            PUBLISH.verify_origin(self.checkout, PUBLISH.REMOTE_URL, None)
+
     def setUp(self) -> None:
         super().setUp()
         directory = tempfile.TemporaryDirectory()
