@@ -11,8 +11,8 @@ release checks.
 <!-- noctalia-versions:start -->
 | Package | Purpose |
 | --- | --- |
-| `gui-apps/noctalia-5.6.0` | Current stable release |
-| `gui-apps/noctalia-5.5.0` | Previous release for rollback |
+| `gui-apps/noctalia-5.7.0` | Current stable release |
+| `gui-apps/noctalia-5.6.0` | Previous release for rollback |
 <!-- noctalia-versions:end -->
 
 `main` keeps exactly two stable Noctalia ebuilds. There is no live `9999`
