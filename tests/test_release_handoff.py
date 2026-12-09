@@ -6,11 +6,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 from overlay_policy import OverlayPolicyError
 from prepare_release import verify_git_archive
-from release_handoff import archive_integrity, read_artifact, verify_manifest
+from release_handoff import archive_integrity, git, read_artifact, verify_manifest
 
 
 def dist_line(version, integrity):
@@ -38,11 +39,35 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(OverlayPolicyError, "file"):
             read_artifact(self.download)
 
+    def test_local_git_failure_preserves_stdout_and_stderr(self):
+        result = subprocess.CompletedProcess(["git"], 128, b"stdout detail\n", b"stderr detail\n")
+        with patch("release_handoff.subprocess.run", return_value=result):
+            with self.assertRaises(OverlayPolicyError) as raised:
+                git(self.root, "apply", "--index")
+        self.assertIn("stdout detail", str(raised.exception))
+        self.assertIn("stderr detail", str(raised.exception))
+        self.assertIn("exit 128", str(raised.exception))
+
+    def test_git_failure_does_not_expose_credentials(self):
+        secret = b"Authorization: Bearer secret https://user:password@example.invalid/"
+        result = subprocess.CompletedProcess(["git"], 128, secret, secret)
+        for args, env in ((("fetch", "origin"), None), (("config", "--list"), {"GH_TOKEN": "secret"})):
+            with self.subTest(args=args), patch("release_handoff.subprocess.run", return_value=result):
+                with self.assertRaises(OverlayPolicyError) as raised:
+                    git(self.root, *args, env=env)
+            message = str(raised.exception)
+            self.assertIn("exit 128", message)
+            self.assertIn(args[0], message)
+            for private in ("secret", "password", "Authorization"):
+                self.assertNotIn(private, message)
+
     def test_manifest_binds_verified_source_and_retained_entry(self):
         archive = self.root / "archive"
         archive.write_bytes(b"checked source")
         integrity = archive_integrity(archive)
         self.assertEqual(integrity["sha512"], hashlib.sha512(b"checked source").hexdigest())
+        self.assertEqual(integrity["blake2b"], hashlib.blake2b(b"checked source").hexdigest())
+        self.assertEqual(integrity["size"], len(b"checked source"))
         fallback = dist_line("5.6.0", {"size": 1, "blake2b": "a" * 128, "sha512": "b" * 128})
         candidate = dist_line("5.7.0", integrity)
         verify_manifest(fallback + candidate, fallback, "5.7.0", "5.6.0", integrity)

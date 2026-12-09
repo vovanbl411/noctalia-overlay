@@ -62,7 +62,7 @@ No automatic merge, overwrite or deletion is permitted.
   parent and can create the missing PR without another push. The log shows
   confirmed branch creation/reuse and the PR/branch readback on failure.
 - Changed base or upstream tag: use a new Update run with the current base.
-- Closed/conflicting PR, nonmatching branch, expired artifact or inconclusive
+- Conflicting open PR, nonmatching branch, expired artifact or inconclusive
   readback: stop, inspect the remote state and resolve it manually. Never delete
   or overwrite an unknown branch. If abandoning a candidate, remove only a
   confirmed orphan you own, and consider its prior PR history.

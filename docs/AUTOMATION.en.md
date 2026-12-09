@@ -30,7 +30,10 @@ Unit tests run in CI only; discovery and preparation do not repeat them.
 
 Watcher reads GitHub's latest stable release, validates the tag format and resolves
 it to a full commit SHA (and the annotated tag object's SHA, if applicable).
-It compares the version with the accepted overlay and checks for existing PRs.
+It compares the version with the accepted overlay and checks the paginated list
+of open PRs. An exact match for the release PR title from any repository or for
+the candidate branch from this repository marks the release as already reported.
+API errors stop discovery.
 Prepare verifies the exact tag again, compares `VERSION` at the resolved commit,
 and compares `PACKAGING.md`, `meson.build` and `meson_options.txt` by Git blob SHA
 against the currently packaged tag. GitHub's tag verification status is recorded;
@@ -69,8 +72,9 @@ Publish checks `origin`, current remote `main`, existing branches and PRs. It
 creates a missing branch with a create-only lease and opens a Draft PR using
 `gh pr create --draft`. An existing candidate branch is reusable only when its
 commit has exactly the verified tree and base parent. A matching existing open
-Draft PR is reported rather than duplicated. Closed or conflicting PRs and
-unknown remote state stop publication. The owner merges manually.
+Draft PR is reported rather than duplicated. Closed PRs do not block a new
+candidate; conflicting open PRs and unknown remote state stop publication.
+The owner merges manually.
 
 ## Local checks
 

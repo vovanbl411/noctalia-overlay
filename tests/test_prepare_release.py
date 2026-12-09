@@ -149,7 +149,24 @@ class PrepareTests(unittest.TestCase):
         with patch.object(prepare, "inspect_upstream", return_value=source_evidence()), \
              patch.object(prepare, "download_source", side_effect=download), \
              patch.object(prepare, "validate_candidate", side_effect=tamper):
-            with self.assertRaises(OverlayPolicyError):
+            with self.assertRaisesRegex(OverlayPolicyError, "README.md"):
+                prepare.prepare(self.root, "v5.7.0", COMMIT, TAG_OBJECT, False, self.env)
+        self.assertFalse((self.temp / "release-handoff").exists())
+
+    def test_changed_fallback_manifest_prevents_artifact(self):
+        def download(tag, commit, path):
+            path.write_bytes(b"verified")
+            return archive_integrity(path)
+
+        def tamper(workspace, distdir):
+            integrity = archive_integrity(distdir / "noctalia-5.7.0.tar.gz")
+            fallback = (self.root / MANIFEST).read_bytes().splitlines(keepends=True)[1]
+            (workspace / MANIFEST).write_bytes(fallback.replace(b" a", b" c", 1) + dist_line("5.7.0", integrity))
+
+        with patch.object(prepare, "inspect_upstream", return_value=source_evidence()), \
+             patch.object(prepare, "download_source", side_effect=download), \
+             patch.object(prepare, "validate_candidate", side_effect=tamper):
+            with self.assertRaisesRegex(OverlayPolicyError, "Retained DIST changed"):
                 prepare.prepare(self.root, "v5.7.0", COMMIT, TAG_OBJECT, False, self.env)
         self.assertFalse((self.temp / "release-handoff").exists())
 

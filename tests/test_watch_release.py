@@ -35,8 +35,7 @@ class WatcherTests(unittest.TestCase):
             {"tag_name": tag, "html_url": f"https://github.com/{watcher.UPSTREAM}/releases/tag/{tag}",
              "draft": False, "prerelease": False},
             {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": self.commit}},
-            {"total_count": 0, "incomplete_results": False, "items": []},
-            [],
+            [[]],
         ]
 
     def test_up_to_date_skips_conflict_lookup(self):
@@ -58,18 +57,32 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(result["release"]["tag_object_sha"], tag_sha)
         self.assertEqual(result["release"]["target_commit_sha"], self.commit)
 
-    def test_conflicts_and_incomplete_search(self):
-        responses = self.responses()
-        responses[2] = {"total_count": 1, "incomplete_results": False,
-                        "items": [{"state": "open", "pull_request": {}}]}
-        with patch.object(watcher, "gh_api", side_effect=responses):
-            self.assertEqual(watcher.watch(self.root, "owner/repo", dry_run=False)["outcome"], "already-reported")
-        responses = self.responses()
-        responses[3] = [{"state": "open", "head": {"ref": "automation/noctalia-v5.2.0", "repo": {"full_name": "owner/repo"}}}]
-        with patch.object(watcher, "gh_api", side_effect=responses):
-            self.assertEqual(watcher.watch(self.root, "owner/repo", dry_run=False)["outcome"], "already-reported")
-        responses[2]["incomplete_results"] = True
-        with patch.object(watcher, "gh_api", side_effect=responses), self.assertRaisesRegex(ValueError, "incomplete"):
+    def test_conflicts_use_exact_title_or_own_branch_across_pages(self):
+        def pull(title, branch, repo):
+            return {"state": "open", "title": title, "head": {"ref": branch, "repo": {"full_name": repo}}}
+        title = "[release-bump] Noctalia v5.2.0"
+        branch = "automation/noctalia-v5.2.0"
+        for pr, outcome in ((pull(title, branch, "fork/repo"), "already-reported"),
+                            (pull(title, "other", "fork/repo"), "already-reported"),
+                            (pull("other", branch, "owner/repo"), "already-reported"),
+                            (pull("other", branch, "fork/repo"), "release-available"),
+                            (pull(title + " suffix", "other", "fork/repo"), "release-available")):
+            responses = self.responses()
+            responses[2] = [[], [pr]]
+            with self.subTest(pr=pr), patch.object(watcher, "gh_api", side_effect=responses) as api:
+                self.assertEqual(watcher.watch(self.root, "owner/repo", dry_run=False)["outcome"], outcome)
+            api.assert_any_call("repos/owner/repo/pulls", "state=open", "per_page=100", paginate=True)
+
+    def test_invalid_pull_listing_and_api_error_fail_closed(self):
+        for listing in (None, {}, [], [None], [[{"state": "open"}]],
+                        [[{"state": "open", "title": "x", "head": {"ref": "x"}}]]):
+            responses = self.responses()
+            responses[2] = listing
+            with self.subTest(listing=listing), patch.object(watcher, "gh_api", side_effect=responses), \
+                 self.assertRaisesRegex(ValueError, "listing"):
+                watcher.watch(self.root, "owner/repo", dry_run=False)
+        with patch.object(watcher, "gh_api", side_effect=self.responses()[:2] + [ValueError("API failed")]), \
+             self.assertRaisesRegex(ValueError, "API failed"):
             watcher.watch(self.root, "owner/repo", dry_run=False)
 
     def test_errors_are_not_reported_as_no_update(self):
@@ -114,7 +127,9 @@ class WatcherTests(unittest.TestCase):
         with patch("watch_release.subprocess.run", side_effect=run):
             result = watcher.watch(self.root, "owner/repo", dry_run=True)
         self.assertEqual(result["outcome"], "dry-run")
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("--paginate", calls[-1])
+        self.assertIn("--slurp", calls[-1])
         self.assertTrue(all(call[:4] == ["gh", "api", "--method", "GET"] for call in calls))
 
 
