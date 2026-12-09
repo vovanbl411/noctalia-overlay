@@ -11,8 +11,8 @@
 <!-- noctalia-versions:start -->
 | Пакет | Назначение |
 | --- | --- |
-| `gui-apps/noctalia-5.6.0` | Текущий стабильный релиз |
-| `gui-apps/noctalia-5.5.0` | Предыдущая версия для отката |
+| `gui-apps/noctalia-5.7.0` | Текущий стабильный релиз |
+| `gui-apps/noctalia-5.6.0` | Предыдущая версия для отката |
 <!-- noctalia-versions:end -->
 
 В `main` хранятся ровно два стабильных ebuild Noctalia. Live-версии
