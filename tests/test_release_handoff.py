@@ -39,15 +39,27 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(OverlayPolicyError, "file"):
             read_artifact(self.download)
 
-    def test_git_failure_reports_safe_reason_without_credentials(self):
-        stderr = b"fatal: Authentication failed for https://user:secret@example.invalid/\nAuthorization: Bearer secret\n"
-        result = subprocess.CompletedProcess(["git"], 128, b"", stderr)
+    def test_local_git_failure_preserves_stdout_and_stderr(self):
+        result = subprocess.CompletedProcess(["git"], 128, b"stdout detail\n", b"stderr detail\n")
         with patch("release_handoff.subprocess.run", return_value=result):
             with self.assertRaises(OverlayPolicyError) as raised:
-                git(self.root, "fetch", "origin")
-        self.assertIn("authentication failed", str(raised.exception))
-        self.assertNotIn("secret", str(raised.exception))
-        self.assertNotIn("Authorization", str(raised.exception))
+                git(self.root, "apply", "--index")
+        self.assertIn("stdout detail", str(raised.exception))
+        self.assertIn("stderr detail", str(raised.exception))
+        self.assertIn("exit 128", str(raised.exception))
+
+    def test_git_failure_does_not_expose_credentials(self):
+        secret = b"Authorization: Bearer secret https://user:password@example.invalid/"
+        result = subprocess.CompletedProcess(["git"], 128, secret, secret)
+        for args, env in ((("fetch", "origin"), None), (("config", "--list"), {"GH_TOKEN": "secret"})):
+            with self.subTest(args=args), patch("release_handoff.subprocess.run", return_value=result):
+                with self.assertRaises(OverlayPolicyError) as raised:
+                    git(self.root, *args, env=env)
+            message = str(raised.exception)
+            self.assertIn("exit 128", message)
+            self.assertIn(args[0], message)
+            for private in ("secret", "password", "Authorization"):
+                self.assertNotIn(private, message)
 
     def test_manifest_binds_verified_source_and_retained_entry(self):
         archive = self.root / "archive"

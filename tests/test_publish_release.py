@@ -187,6 +187,60 @@ class PublishTests(unittest.TestCase):
             publish.publish_candidate(self.root, tag, tree, {**evidence, "base": "c" * 40}, None)
         self.assertIsNone(publish.remote_ref(self.root, REF, None))
 
+    def test_closed_pr_does_not_block_creation_or_retry(self):
+        evidence, candidate_patch = self.make_artifact()
+        tag, tree = self.stage(evidence, candidate_patch)
+        title = f"[release-bump] Noctalia {TAG}"
+        closed = {"state": "closed", "title": title, "head": {"ref": BRANCH,
+                  "repo": {"full_name": publish.REPOSITORY}}}
+        prs = [closed]
+        real_run = subprocess.run
+        fail_first = True
+
+        def api(endpoint, *fields, paginate=False):
+            self.assertEqual(endpoint, f"repos/{publish.REPOSITORY}/pulls")
+            self.assertTrue(paginate)
+            self.assertIn("state=open", fields)
+            return [[pr for pr in prs if pr["state"] == "open"]]
+
+        def run(command, *args, **kwargs):
+            nonlocal fail_first
+            if command[:3] == ["gh", "pr", "create"]:
+                if fail_first:
+                    fail_first = False
+                    raise subprocess.CalledProcessError(1, command)
+                head = publish.remote_ref(self.root, REF, None)
+                prs.append({"state": "open", "title": title, "draft": True,
+                            "head": {"sha": head, "ref": BRANCH, "repo": {"full_name": publish.REPOSITORY}},
+                            "base": {"ref": "main", "sha": self.base, "repo": {"full_name": publish.REPOSITORY}},
+                            "html_url": "https://github.com/example/repo/pull/2"})
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return real_run(command, *args, **kwargs)
+
+        with patch.object(publish, "gh_api", side_effect=api), \
+             patch.object(publish.subprocess, "run", side_effect=run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                publish.publish_candidate(self.root, tag, tree, evidence, None)
+            head = publish.remote_ref(self.root, REF, None)
+            self.assertIsNotNone(head)
+            git(self.root, "checkout", "--detach", self.base)
+            tag, tree = self.stage(evidence, candidate_patch)
+            self.assertEqual(publish.publish_candidate(self.root, tag, tree, evidence, None), prs[-1]["html_url"])
+            self.assertEqual(publish.publish_candidate(self.root, tag, tree, evidence, None), prs[-1]["html_url"])
+        self.assertEqual(len(prs), 2)
+        self.assertEqual(prs[0]["state"], "closed")
+        self.assertEqual(publish.remote_ref(self.root, REF, None), head)
+
+    def test_conflicting_existing_branch_is_not_overwritten(self):
+        git(self.root, "push", "origin", f"HEAD:{REF}")
+        existing = publish.remote_ref(self.root, REF, None)
+        evidence, candidate_patch = self.make_artifact()
+        tag, tree = self.stage(evidence, candidate_patch)
+        with patch.object(publish, "pull_requests", return_value=([], [])), \
+             self.assertRaisesRegex(OverlayPolicyError, "Existing branch differs"):
+            publish.publish_candidate(self.root, tag, tree, evidence, None)
+        self.assertEqual(publish.remote_ref(self.root, REF, None), existing)
+
     def test_prepare_publish_and_retry_after_branch_creation(self):
         evidence, candidate_patch = self.make_artifact()
         tag, tree = self.stage(evidence, candidate_patch)

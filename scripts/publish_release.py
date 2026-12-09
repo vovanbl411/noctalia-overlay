@@ -143,7 +143,7 @@ def pull_requests(branch: str, title: str) -> tuple[list, list]:
         pages = gh_api(f"repos/{REPOSITORY}/pulls", "per_page=100", *fields, paginate=True)
         require(isinstance(pages, list) and all(isinstance(page, list) for page in pages), "Incomplete PR listing.")
         return [pull for page in pages for pull in page]
-    exact = list_pulls("state=all", f"head={REPOSITORY.split('/')[0]}:{branch}")
+    exact = list_pulls("state=open", f"head={REPOSITORY.split('/')[0]}:{branch}")
     conflicts = [pull for pull in list_pulls("state=open") if pull["title"] == title
                  and (pull["head"]["ref"] != branch or pull["head"].get("repo") is None
                       or pull["head"]["repo"]["full_name"] != REPOSITORY)]
@@ -175,10 +175,10 @@ def publish_candidate(root: Path, tag: str, tree: str, evidence: dict, git_env: 
         commit = head
         print(f"Reusing verified {ref} at {commit}", flush=True)
         if exact:
-            require(len(exact) == 1 and matches_pr(exact[0], commit, base), "Existing or closed PR requires owner review.")
+            require(len(exact) == 1 and matches_pr(exact[0], commit, base), "Existing PR requires owner review.")
             return exact[0]["html_url"]
     else:
-        require(not exact, "Prior PR for candidate branch requires owner review.")
+        require(not exact, "Open PR for candidate branch requires owner review.")
         git(root, "-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
             "commit", "-m", f"update: Noctalia {tag}")
         commit = git(root, "rev-parse", "HEAD").decode().strip()

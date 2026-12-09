@@ -72,8 +72,9 @@ Publish checks `origin`, current remote `main`, existing branches and PRs. It
 creates a missing branch with a create-only lease and opens a Draft PR using
 `gh pr create --draft`. An existing candidate branch is reusable only when its
 commit has exactly the verified tree and base parent. A matching existing open
-Draft PR is reported rather than duplicated. Closed or conflicting PRs and
-unknown remote state stop publication. The owner merges manually.
+Draft PR is reported rather than duplicated. Closed PRs do not block a new
+candidate; conflicting open PRs and unknown remote state stop publication.
+The owner merges manually.
 
 ## Local checks
 

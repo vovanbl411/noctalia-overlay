@@ -27,14 +27,14 @@ def require(condition: bool, message: str) -> None:
 def git(root: Path, *args: str, env: dict | None = None, input: bytes | None = None) -> bytes:
     result = subprocess.run(["git", "-C", str(root), *args], env=env, input=input, capture_output=True)
     if result.returncode:
-        output = (result.stdout + b"\n" + result.stderr).decode("utf-8", errors="replace").lower()
-        reasons = ("non-fast-forward", "fetch first", "authentication failed", "permission denied",
-                   "could not read from remote repository", "not a git repository", "invalid object name",
-                   "bad revision", "does not exist", "already exists", "patch does not apply",
-                   "patch failed", "corrupt patch", "does not match index", "trailing whitespace",
-                   "failed to push some refs", "connection refused", "could not resolve host")
-        reason = next((item for item in reasons if item in output), "details suppressed")
-        raise OverlayPolicyError(f"Git {args[0]} failed (exit {result.returncode}): {reason}.")
+        message = f"Git {args[0]} failed (exit {result.returncode})"
+        if env is None and args[0] not in {"fetch", "push", "ls-remote", "clone", "pull", "remote", "config"}:
+            output = (result.stdout + b"\n" + result.stderr).decode("utf-8", errors="replace").strip()
+            if output:
+                message += f": {output}"
+        else:
+            message += ": authenticated or remote operation; output suppressed"
+        raise OverlayPolicyError(message)
     return result.stdout
 
 
