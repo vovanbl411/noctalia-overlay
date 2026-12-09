@@ -243,10 +243,12 @@ def prepare(root: Path, tag: str, commit: str, tag_object: str, dry_run: bool, e
     require(archive_integrity(path) == integrity, "Distfile changed during pkgcore checks.")
     verify_manifest((workspace / MANIFEST).read_bytes(), (root / MANIFEST).read_bytes(), version, current, integrity)
     # Validation may create metadata cache, but must not change the prepared files.
-    git(workspace, "diff", "--exit-code", "--", ".", ":(exclude)gui-apps/noctalia/Manifest",
-        ":(exclude)metadata/md5-cache/**")
-    git(workspace, "diff", "--cached", "--exit-code", rotation_tree, "--", ".",
-        ":(exclude)gui-apps/noctalia/Manifest", ":(exclude)metadata/md5-cache/**")
+    for options in ((), ("--cached", rotation_tree)):
+        changes = git(workspace, "diff", "--no-renames", "--name-status", "-z", *options, "--", ".",
+                      ":(exclude)gui-apps/noctalia/Manifest", ":(exclude)metadata/md5-cache/**")
+        if changes:
+            entries = changes.split(b"\0")[:-1]
+            raise OverlayPolicyError(f"Validation changed prepared paths and operations: {entries!r}.")
     git(workspace, "add", "-A", "--", ".", ":(exclude)metadata/md5-cache/**")
     tree = verify_candidate_index(workspace, version, version_text(state.fallback.version))
     validate_overlay(workspace)

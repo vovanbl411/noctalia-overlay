@@ -87,26 +87,23 @@ def watch(root: Path, repository: str, *, dry_run: bool) -> dict:
 
     title = f"[release-bump] Noctalia {tag}"
     branch = f"automation/noctalia-{tag}"
-    query = f'repo:{repository} is:pr is:open in:title "{title}"'
-    search = gh_api("search/issues", f"q={query}", "per_page=1")
-    if (not isinstance(search, dict) or search.get("incomplete_results") is not False
-            or type(search.get("total_count")) is not int or search["total_count"] < 0
-            or not isinstance(search.get("items"), list)
-            or len(search["items"]) != min(search["total_count"], 1)
-            or any(not isinstance(item, dict) or item.get("state") != "open"
-                   or not isinstance(item.get("pull_request"), dict) for item in search["items"])):
-        raise ValueError("GitHub pull request search response is incomplete or malformed.")
-    owner = repository.split("/", 1)[0]
-    pulls = gh_api(f"repos/{repository}/pulls", "state=open", f"head={owner}:{branch}", "per_page=100")
-    if not isinstance(pulls, list) or len(pulls) >= 100:
-        raise ValueError("GitHub exact-head pull request response is inconclusive.")
-    for pull in pulls:
+    pages = gh_api(f"repos/{repository}/pulls", "state=open", "per_page=100", paginate=True)
+    if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+        raise ValueError("GitHub open pull request listing is incomplete or malformed.")
+    reported = False
+    for pull in (pull for page in pages for pull in page):
         if (not isinstance(pull, dict) or pull.get("state") != "open"
-                or not isinstance(pull.get("head"), dict) or pull["head"].get("ref") != branch
-                or not isinstance(pull["head"].get("repo"), dict)
-                or pull["head"]["repo"].get("full_name") != repository):
-            raise ValueError("GitHub exact-head pull request response is inconclusive.")
-    result["outcome"] = "already-reported" if search["total_count"] or pulls else "dry-run" if dry_run else "release-available"
+                or not isinstance(pull.get("title"), str) or not isinstance(pull.get("head"), dict)
+                or not isinstance(pull["head"].get("ref"), str) or "repo" not in pull["head"]
+                or (pull["head"].get("repo") is not None
+                    and (not isinstance(pull["head"]["repo"], dict)
+                         or not isinstance(pull["head"]["repo"].get("full_name"), str)))):
+            raise ValueError("GitHub open pull request listing is incomplete or malformed.")
+        head = pull["head"]
+        reported |= (pull["title"] == title or
+                     head["ref"] == branch and head.get("repo") is not None
+                     and head["repo"]["full_name"] == repository)
+    result["outcome"] = "already-reported" if reported else "dry-run" if dry_run else "release-available"
     return result
 
 

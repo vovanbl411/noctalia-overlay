@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -23,9 +24,17 @@ def require(condition: bool, message: str) -> None:
         raise OverlayPolicyError(message)
 
 
-def git(root: Path, *args: str, env: dict | None = None) -> bytes:
-    result = subprocess.run(["git", "-C", str(root), *args], env=env, capture_output=True)
-    require(result.returncode == 0, f"Git {args[0]} failed (exit {result.returncode}).")
+def git(root: Path, *args: str, env: dict | None = None, input: bytes | None = None) -> bytes:
+    result = subprocess.run(["git", "-C", str(root), *args], env=env, input=input, capture_output=True)
+    if result.returncode:
+        output = (result.stdout + b"\n" + result.stderr).decode("utf-8", errors="replace").lower()
+        reasons = ("non-fast-forward", "fetch first", "authentication failed", "permission denied",
+                   "could not read from remote repository", "not a git repository", "invalid object name",
+                   "bad revision", "does not exist", "already exists", "patch does not apply",
+                   "patch failed", "corrupt patch", "does not match index", "trailing whitespace",
+                   "failed to push some refs", "connection refused", "could not resolve host")
+        reason = next((item for item in reasons if item in output), "details suppressed")
+        raise OverlayPolicyError(f"Git {args[0]} failed (exit {result.returncode}): {reason}.")
     return result.stdout
 
 
@@ -52,13 +61,12 @@ def distfile(version: str) -> str:
 
 def archive_integrity(path: Path) -> dict:
     with path.open("rb") as stream:
-        hashes = {name: hashlib.new(name) for name in ("blake2b", "sha512")}
-        size = 0
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            size += len(block)
-            for digest in hashes.values():
-                digest.update(block)
-    return {"size": size, **{name: digest.hexdigest() for name, digest in hashes.items()}}
+        size = os.fstat(stream.fileno()).st_size
+        hashes = {}
+        for name in ("blake2b", "sha512"):
+            stream.seek(0)
+            hashes[name] = hashlib.file_digest(stream, name).hexdigest()
+    return {"size": size, **hashes}
 
 
 def manifest_entries(data: bytes) -> dict[str, str]:
@@ -88,17 +96,20 @@ def verify_candidate_index(root: Path, version: str, removed: str) -> str:
                 (b"M", str(MANIFEST).encode()), (b"A", str(ebuild(version)).encode()),
                 (b"D", str(ebuild(removed)).encode())}
     entries = git(root, "diff", "--cached", "--no-renames", "--name-status", "-z").split(b"\0")
-    require(entries[-1] == b"" and len(entries) == 2 * len(expected) + 1
-            and set(zip(entries[::2], entries[1::2])) == expected, "Unexpected staged candidate changes.")
+    actual = set(zip(entries[::2], entries[1::2]))
+    if entries[-1] != b"" or len(entries) != 2 * len(expected) + 1 or actual != expected:
+        missing = sorted(expected - actual)
+        unexpected = sorted(actual - expected)
+        raise OverlayPolicyError(f"Unexpected staged candidate changes: missing {missing!r}; unexpected {unexpected!r}.")
     git(root, "diff", "--cached", "--check")
     for status, name in expected:
         path = name.decode()
         if status == b"D":
             mode = git(root, "ls-tree", "HEAD", "--", path)
-            require(mode.startswith(b"100644 blob "), "Unexpected base file mode.")
+            require(mode.startswith(b"100644 blob "), f"Unexpected base file mode: {path} (D).")
         else:
             mode = git(root, "ls-files", "--stage", "--", path)
-            require(mode.startswith(b"100644 "), "Unexpected staged file mode.")
+            require(mode.startswith(b"100644 "), f"Unexpected staged file mode: {path} ({status.decode()}).")
     return git(root, "write-tree").decode().strip()
 
 

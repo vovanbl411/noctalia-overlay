@@ -152,7 +152,7 @@ class PublishTests(unittest.TestCase):
                     git(clone, "update-index", "--chmod=+x", name)
                 bad_patch = git(clone, "diff", "--cached", "--binary", "--full-index", "--no-renames")
                 provenance = {key: value for key, value in source_evidence().items() if key not in {"url", "packaging_changes"}}
-                with patch.object(publish, "upstream_tag", return_value=provenance), self.assertRaisesRegex(OverlayPolicyError, "Unexpected staged"):
+                with patch.object(publish, "upstream_tag", return_value=provenance), self.assertRaisesRegex(OverlayPolicyError, f"Unexpected staged.*{name}"):
                     target = self.temp / ("target-" + mode)
                     subprocess.run(["git", "clone", "--no-local", "-q", str(self.root), str(target)], check=True)
                     publish.stage_candidate(target, evidence, bad_patch, self.env)
@@ -165,6 +165,17 @@ class PublishTests(unittest.TestCase):
             self.stage(evidence, candidate_patch)
         self.assertEqual(git(self.root, "status", "--porcelain"), b"")
         self.assertIsNone(publish.remote_ref(self.root, REF, None))
+
+    def test_conflicting_title_from_fork_with_same_branch(self):
+        title = f"[release-bump] Noctalia {TAG}"
+        foreign = {"title": title, "head": {"ref": BRANCH, "repo": {"full_name": "fork/noctalia-overlay"}}}
+        own = {"title": title, "head": {"ref": BRANCH, "repo": {"full_name": publish.REPOSITORY}}}
+        with patch.object(publish, "gh_api", side_effect=[[[own]], [[own, foreign]]]):
+            exact, conflicts = publish.pull_requests(BRANCH, title)
+        self.assertEqual(exact, [own])
+        self.assertEqual(conflicts, [foreign])
+        with patch.object(publish, "gh_api", side_effect=ValueError("API failed")), self.assertRaisesRegex(ValueError, "API failed"):
+            publish.pull_requests(BRANCH, title)
 
     def test_stale_base_and_conflict_do_not_create_branch(self):
         evidence, candidate_patch = self.make_artifact()

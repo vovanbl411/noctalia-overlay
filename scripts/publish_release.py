@@ -130,8 +130,7 @@ def stage_candidate(root: Path, evidence: dict, patch: bytes, env: dict) -> tupl
     state = validate_overlay(root)
     require(parse_version(version) > state.current.version, "Candidate is not newer than the base.")
     removed = version_text(state.fallback.version)
-    subprocess.run(["git", "-C", str(root), "apply", "--index", "--whitespace=error", "-"],
-                   input=patch, check=True, capture_output=True)
+    git(root, "apply", "--index", "--whitespace=error", "-", input=patch)
     tree = verify_candidate_index(root, version, removed)
     require(tree == evidence["tree"], "Candidate tree differs from Prepare.")
     validate_overlay(root)
@@ -145,7 +144,9 @@ def pull_requests(branch: str, title: str) -> tuple[list, list]:
         require(isinstance(pages, list) and all(isinstance(page, list) for page in pages), "Incomplete PR listing.")
         return [pull for page in pages for pull in page]
     exact = list_pulls("state=all", f"head={REPOSITORY.split('/')[0]}:{branch}")
-    conflicts = [pull for pull in list_pulls("state=open") if pull["title"] == title and pull["head"]["ref"] != branch]
+    conflicts = [pull for pull in list_pulls("state=open") if pull["title"] == title
+                 and (pull["head"]["ref"] != branch or pull["head"].get("repo") is None
+                      or pull["head"]["repo"]["full_name"] != REPOSITORY)]
     require(all(pull["head"]["ref"] == branch and pull["head"]["repo"] is not None
                 and pull["head"]["repo"]["full_name"] == REPOSITORY for pull in exact), "Inconclusive exact-head PR lookup.")
     return exact, conflicts

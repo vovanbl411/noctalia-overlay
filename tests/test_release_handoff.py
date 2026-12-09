@@ -6,11 +6,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 from overlay_policy import OverlayPolicyError
 from prepare_release import verify_git_archive
-from release_handoff import archive_integrity, read_artifact, verify_manifest
+from release_handoff import archive_integrity, git, read_artifact, verify_manifest
 
 
 def dist_line(version, integrity):
@@ -38,11 +39,23 @@ class HandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(OverlayPolicyError, "file"):
             read_artifact(self.download)
 
+    def test_git_failure_reports_safe_reason_without_credentials(self):
+        stderr = b"fatal: Authentication failed for https://user:secret@example.invalid/\nAuthorization: Bearer secret\n"
+        result = subprocess.CompletedProcess(["git"], 128, b"", stderr)
+        with patch("release_handoff.subprocess.run", return_value=result):
+            with self.assertRaises(OverlayPolicyError) as raised:
+                git(self.root, "fetch", "origin")
+        self.assertIn("authentication failed", str(raised.exception))
+        self.assertNotIn("secret", str(raised.exception))
+        self.assertNotIn("Authorization", str(raised.exception))
+
     def test_manifest_binds_verified_source_and_retained_entry(self):
         archive = self.root / "archive"
         archive.write_bytes(b"checked source")
         integrity = archive_integrity(archive)
         self.assertEqual(integrity["sha512"], hashlib.sha512(b"checked source").hexdigest())
+        self.assertEqual(integrity["blake2b"], hashlib.blake2b(b"checked source").hexdigest())
+        self.assertEqual(integrity["size"], len(b"checked source"))
         fallback = dist_line("5.6.0", {"size": 1, "blake2b": "a" * 128, "sha512": "b" * 128})
         candidate = dist_line("5.7.0", integrity)
         verify_manifest(fallback + candidate, fallback, "5.7.0", "5.6.0", integrity)
