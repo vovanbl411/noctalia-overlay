@@ -81,7 +81,7 @@ class HandoffTests(unittest.TestCase):
     def test_source_archive_exact_commit_and_truncation(self):
         repo = self.root / "git"
         repo.mkdir()
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "init", "--object-format=sha1", "-q", str(repo)], check=True)
         (repo / "VERSION").write_text("5.7.0\n")
         subprocess.run(["git", "-C", str(repo), "add", "VERSION"], check=True)
         subprocess.run(["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "source"], check=True)

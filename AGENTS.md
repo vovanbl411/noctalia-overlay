@@ -6,7 +6,9 @@
   and `profiles/` for packaging facts. Check the [release workflow](.github/workflows/release-watcher.yml)
   and [release update](.github/workflows/release-update.yml) for automation behavior.
   Unit tests live in `tests/` and run in CI only.
-- The current implementation targets [Gentoo Overlay Standard v0.4](https://github.com/vovanbl411/gentoo-overlay-standard/blob/d083f2480bbb7426894c793b2a0f050f78f566d0/STANDARD.md). Adoption and selection as a reference require a separate owner decision.
+- Follow [Gentoo Overlay Standard v0.6](https://github.com/vovanbl411/gentoo-overlay-standard/blob/6873ecfe3765c95a1d258d8f0f32f8048b2b50b2/STANDARD.md).
+  Its [README](https://github.com/vovanbl411/gentoo-overlay-standard/blob/6873ecfe3765c95a1d258d8f0f32f8048b2b50b2/README.md) designates [Noctalia at `f70ee0614902`](https://github.com/vovanbl411/noctalia-overlay/tree/f70ee0614902ae309454f21aa82da08701e1a3fc)
+  as the release automation reference. Later revisions require separate owner approval.
 - Keep exactly two stable `noctalia-X.Y.Z.ebuild` files in
   `gui-apps/noctalia/`, with `EAPI=8` and `~amd64`. Do not add `9999`.
   In an ordinary release update, copy the current ebuild to the new version,

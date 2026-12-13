@@ -6,7 +6,7 @@
 
 | Workflow | Trigger | Responsibility |
 | --- | --- | --- |
-| [`ci.yml`](../.github/workflows/ci.yml) | Push to `main`, PR targeting `main` | Offline automation unit tests. |
+| [`ci.yml`](../.github/workflows/ci.yml) | Push to `main`, PR targeting `main` | Offline unit tests of automation and the checked-out ebuild pair against both README tables. |
 | [`release-watcher.yml`](../.github/workflows/release-watcher.yml) | Daily at 06:17 UTC or manual | Discover a newer stable release and pass its tag and SHA to the local update workflow. |
 | [`release-update.yml`](../.github/workflows/release-update.yml) | Called by Watcher or manual | Prepare and validate the candidate, then publish a Draft PR. |
 

@@ -28,7 +28,7 @@ def copy_overlay(root):
         (root / name).write_text("<!-- noctalia-versions:start -->\n`gui-apps/noctalia-5.6.0`\n"
                                 "`gui-apps/noctalia-5.5.0`\n<!-- noctalia-versions:end -->\n")
     (root / "scripts").mkdir()
-    git(root, "init", "-q")
+    git(root, "init", "--object-format=sha1", "-q")
     git(root, "add", "-A")
     git(root, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
     return git(root, "rev-parse", "HEAD").decode().strip()
