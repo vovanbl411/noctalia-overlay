@@ -29,7 +29,7 @@ class PublishTests(unittest.TestCase):
         self.root.mkdir()
         self.base = copy_overlay(self.root)
         self.remote = self.temp / "remote.git"
-        subprocess.run(["git", "init", "--bare", "-q", str(self.remote)], check=True)
+        subprocess.run(["git", "init", "--object-format=sha1", "--bare", "-q", str(self.remote)], check=True)
         git(self.root, "remote", "add", "origin", str(self.remote))
         git(self.root, "push", "origin", "HEAD:refs/heads/main")
         git(self.root, "checkout", "--detach", self.base)

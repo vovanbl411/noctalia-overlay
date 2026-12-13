@@ -39,6 +39,12 @@ class OverlayPolicyTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.directory.cleanup()
 
+    def test_checked_in_overlay_policy(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        state = validate_overlay(root)
+        self.assertEqual(set(state.current.path.parent.glob("*.ebuild")),
+                         {state.current.path, state.fallback.path})
+
     def test_policy_accepts_exactly_two_stable_ebuilds(self) -> None:
         create_overlay(self.root, ("5.0.1", "5.1.0"), readme_versions=("5.1.0", "5.0.1"))
 

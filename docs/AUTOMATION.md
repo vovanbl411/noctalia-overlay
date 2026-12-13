@@ -6,7 +6,7 @@
 
 | Workflow | Событие | Назначение |
 | --- | --- | --- |
-| [`ci.yml`](../.github/workflows/ci.yml) | Push в `main`, PR в `main` | Offline unit-тесты автоматизации. |
+| [`ci.yml`](../.github/workflows/ci.yml) | Push в `main`, PR в `main` | Офлайн-тесты автоматизации и сверка пары ebuild в checkout с таблицами обоих README. |
 | [`release-watcher.yml`](../.github/workflows/release-watcher.yml) | Ежедневно в 06:17 UTC или вручную | Найти новый стабильный релиз и передать его тег и SHA локальному workflow обновления. |
 | [`release-update.yml`](../.github/workflows/release-update.yml) | Вызов из Watcher или вручную | Подготовить и проверить кандидата, затем опубликовать Draft PR. |
 
